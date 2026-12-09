@@ -1,0 +1,23 @@
+name: protected-paths
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  protected-paths:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Fail if protected files changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" --jq '.[].filename')
+          bad=$(printf '%s\n' "$files" | grep -E '^\.github/|(^|/)pyproject\.toml$|(^|/)uv\.lock$|(^|/)package(-lock)?\.json$|(^|/)conftest\.py$|(^|/)tests/fixtures/|^run_tests\.py$|^sonar-project\.properties$' || true)
+          if [ -n "$bad" ]; then
+            echo "These files define the rules and need the owner:"
+            echo "$bad"
+            exit 1
+          fi
