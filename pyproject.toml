@@ -88,3 +88,4 @@ known-first-party = ["app"]
 pythonpath = ["backend"]
 testpaths = ["backend/tests"]
 asyncio_mode = "auto"
+# protected-paths probe
