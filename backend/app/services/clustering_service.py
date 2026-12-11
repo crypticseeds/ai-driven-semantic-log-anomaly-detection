@@ -558,8 +558,11 @@ class ClusteringService:
         Returns:
             Dictionary with cluster information or None if not found
         """
+        # Track if we created the session ourselves
+        created_session = False
         if db is None:
             db = next(get_db())
+            created_session = True
 
         try:
             metadata = (
@@ -604,7 +607,8 @@ class ClusteringService:
             logger.error(f"Error getting cluster info: {e}", exc_info=True)
             return None
         finally:
-            if db:
+            # Only close the session if we created it ourselves
+            if created_session and db:
                 db.close()
 
     def get_cluster_info_by_log_id(
