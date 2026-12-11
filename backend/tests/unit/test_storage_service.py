@@ -38,9 +38,19 @@ class TestStorageService:
         mock_log_entry_model.return_value = log_entry
         mock_db = MagicMock(spec=Session)
 
-        result = StorageService().save_log_entry(_processed_log(), mock_db)
+        processed_log = _processed_log()
+        result = StorageService().save_log_entry(processed_log, mock_db)
 
         assert result == log_id
+        mock_log_entry_model.assert_called_once_with(
+            timestamp=processed_log.timestamp,
+            level=processed_log.level,
+            service=processed_log.service,
+            message=processed_log.message,
+            raw_log=processed_log.raw_log,
+            log_metadata=processed_log.metadata,
+            pii_redacted=processed_log.pii_redacted,
+        )
         mock_db.add.assert_called_once_with(log_entry)
         mock_db.commit.assert_called_once_with()
         mock_db.refresh.assert_called_once_with(log_entry)
