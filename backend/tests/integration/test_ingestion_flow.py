@@ -15,7 +15,8 @@ from app.services.metadata_extractor import metadata_extractor
 from app.services.pii_service import pii_service
 from app.services.storage_service import storage_service
 
-# Keep synthetic PII fixtures out of source as complete values.
+# Conventional fictional example; keep components separate in source.
+_TEST_PERSON = " ".join(("John", "Doe"))
 _TEST_PHONE = "-".join(("555", "123", "4567"))
 _TEST_SSN = "-".join(("123", "45", "6789"))
 _TEST_PRIVATE_IP = ".".join(("192", "168", "1", "1"))
@@ -179,17 +180,15 @@ class TestPIIDetection:
 
     def test_person_name_detection(self):
         """Test person name detection."""
-        text = "User John Smith logged in"
+        text = f"User {_TEST_PERSON} logged in"
         entities = pii_service.detect_pii(text)
 
-        # Presidio may detect person names
-        if len(entities) > 0:
-            assert any(e["entity_type"] == "PERSON" for e in entities)
+        assert any(e["entity_type"] == "PERSON" for e in entities)
 
     def test_multiple_pii_types(self):
         """Test detection of multiple PII types in one text."""
         text = (
-            f"User John Smith (john.smith@example.com) called from {_TEST_PHONE} "
+            f"User {_TEST_PERSON} (john.smith@example.com) called from {_TEST_PHONE} "
             f"with SSN {_TEST_SSN} from IP {_TEST_PRIVATE_IP}"
         )
         entities = pii_service.detect_pii(text)
