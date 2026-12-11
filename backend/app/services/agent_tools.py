@@ -18,6 +18,23 @@ from app.services.qdrant_service import qdrant_service
 logger = logging.getLogger(__name__)
 
 
+def _extract_context_logs(
+    search_results: list[dict[str, Any]], *, include_service: bool = False
+) -> list[dict[str, Any]]:
+    """Build LLM context from Qdrant search result payloads."""
+    context_logs = []
+    for result in search_results:
+        payload = result.get("payload") or {}
+        context = {
+            "level": payload.get("level", "N/A"),
+            "message": payload.get("message", ""),
+        }
+        if include_service:
+            context["service"] = payload.get("service", "N/A")
+        context_logs.append(context)
+    return context_logs
+
+
 @tool
 def analyze_anomaly_tool(
     log_message: str,
@@ -54,14 +71,7 @@ def analyze_anomaly_tool(
                     query_embedding=query_embedding,
                     limit=5,
                 )
-                context_logs = [
-                    {
-                        "level": log.get("level", "N/A"),
-                        "message": log.get("message", ""),
-                        "service": log.get("service", "N/A"),
-                    }
-                    for log in similar_logs
-                ]
+                context_logs = _extract_context_logs(similar_logs, include_service=True)
         except Exception as e:
             logger.warning(f"Failed to retrieve context logs: {e}")
 
@@ -133,13 +143,7 @@ def detect_anomaly_tool(
                     query_embedding=query_embedding,
                     limit=5,
                 )
-                context_logs = [
-                    {
-                        "level": log.get("level", "N/A"),
-                        "message": log.get("message", ""),
-                    }
-                    for log in similar_logs
-                ]
+                context_logs = _extract_context_logs(similar_logs)
         except Exception as e:
             logger.warning(f"Failed to retrieve context logs: {e}")
 
@@ -223,13 +227,7 @@ def analyze_anomaly_with_cluster_context(
                     query_embedding=query_embedding,
                     limit=5,
                 )
-                context_logs = [
-                    {
-                        "level": log.get("level", "N/A"),
-                        "message": log.get("message", ""),
-                    }
-                    for log in similar_logs
-                ]
+                context_logs = _extract_context_logs(similar_logs)
         except Exception as e:
             logger.warning(f"Failed to retrieve context logs: {e}")
 
