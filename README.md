@@ -95,7 +95,7 @@ OpenAI GPT models provide:
 
    Required secrets in Doppler:
    - `DATABASE_URL` - PostgreSQL connection string
-   - `KAFKA_BOOTSTRAP_SERVERS` - Kafka bootstrap servers (default: `localhost:9092`)
+   - `KAFKA_BOOTSTRAP_SERVERS` - Kafka bootstrap servers (`localhost:9094` for host processes, `kafka:9092` inside the Compose network)
    - `OPENAI_API_KEY` - OpenAI API key
    - `QDRANT_URL` - Qdrant Cloud URL (optional)
    - `QDRANT_API_KEY` - Qdrant Cloud API key (optional)
@@ -112,17 +112,30 @@ OpenAI GPT models provide:
 
 ### Service Endpoints
 
+#### Started by Compose
 
-| Service         | Port | URL                                 |
-| --------------- | ---- | ----------------------------------- |
-| NextJs Frontend | 3000 | http://localhost:3000               |
-| FastAPI Backend | 8000 | http://localhost:8000/docs          |
-| Grafana         | 3000 | http://localhost:3001 (admin/admin) |
-| Prometheus      | 9090 | http://localhost:9090               |
-| Tempo           | 3200 | http://localhost:3200               |
-| Kafka           | 9092 | localhost:9092 (binary protocol)    |
-| Kafbat UI       | 8080 | http://localhost:8080               |
-| PostgreSQL      | 5432 | localhost:5432                      |
+The startup command above starts these services:
+
+| Service         | Host endpoint                          | In-network endpoint       |
+| --------------- | -------------------------------------- | ------------------------- |
+| FastAPI Backend | http://localhost:8000/docs             | http://backend:8000       |
+| Kafka           | localhost:9094 (binary protocol)       | kafka:9092                |
+| PostgreSQL      | localhost:5432                         | postgres:5432             |
+| Fluent Bit      | localhost:24224 (TCP/UDP log forwarder) | fluentbit:24224           |
+
+Compose also runs the one-shot `kafka-init` service to create the Kafka topics.
+
+#### Optional services (commented out in Compose)
+
+The following service definitions are commented out in `infra/docker-compose.yml`. They are **not started** by the command above; uncomment and configure them before using these endpoints.
+
+| Service         | Host port | Container port | URL                                 |
+| --------------- | --------- | -------------- | ----------------------------------- |
+| Next.js Frontend | 3000      | 3000           | http://localhost:3000               |
+| Grafana         | 3001      | 3000           | http://localhost:3001 (admin/admin) |
+| Prometheus      | 9090      | 9090           | http://localhost:9090               |
+| Tempo           | 3200      | 3200           | http://localhost:3200               |
+| Kafbat UI       | 8080      | 8080           | http://localhost:8080               |
 
 ## Key Features
 
