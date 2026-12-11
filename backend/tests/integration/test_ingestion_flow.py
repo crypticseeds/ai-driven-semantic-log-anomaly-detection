@@ -2,7 +2,6 @@
 
 import json
 from datetime import datetime
-from unittest.mock import patch
 
 import pytest
 from sqlalchemy import text
@@ -354,28 +353,8 @@ class TestIngestionFlow:
         assert processed_log.level in ["INFO", "DEBUG", "WARN", "ERROR"]
         assert processed_log.service is not None
 
-    @patch("app.services.storage_service.qdrant_service")
-    @patch("app.services.storage_service.embedding_service")
-    def test_storage_service(
-        self, mock_embedding_service, mock_qdrant_service, db_session: Session
-    ):
-        """Test storing processed log entry to PostgreSQL and Qdrant."""
-        # Mock embedding generation
-        mock_embedding = [0.1] * 1536
-        mock_embedding_result = {
-            "embedding": mock_embedding,
-            "model": "text-embedding-3-small",
-            "timestamp": datetime.utcnow(),
-            "cost_usd": 0.0001,
-            "tokens": 10,
-            "cached": False,
-        }
-        mock_embedding_service.generate_embedding.return_value = mock_embedding_result
-
-        # Mock Qdrant storage
-        mock_qdrant_service.store_vector.return_value = True
-        mock_qdrant_service.ensure_collection.return_value = True
-
+    def test_storage_service(self, db_session: Session):
+        """Test storing a processed log entry through the PostgreSQL-only fast path."""
         processed_log = ProcessedLogEntry(
             timestamp=datetime.utcnow(),
             level="ERROR",
@@ -389,49 +368,14 @@ class TestIngestionFlow:
         log_id = storage_service.save_log_entry(processed_log, db_session)
         assert log_id is not None
 
-        # Verify PostgreSQL storage
         saved_entry = db_session.query(LogEntry).filter(LogEntry.id == log_id).first()
         assert saved_entry is not None
         assert saved_entry.level == "ERROR"
         assert saved_entry.service == "test-service"
         assert saved_entry.message == "Test log message"
 
-        # Verify embedding was generated
-        mock_embedding_service.generate_embedding.assert_called_once_with(
-            "Test log message", use_cache=True
-        )
-
-        # Verify Qdrant vector storage was called
-        mock_qdrant_service.store_vector.assert_called_once()
-        call_args = mock_qdrant_service.store_vector.call_args
-        assert call_args[0][0] == log_id  # log_id
-        assert call_args[0][1] == mock_embedding  # embedding
-        assert call_args[0][2]["level"] == "ERROR"  # payload level
-        assert call_args[0][2]["service"] == "test-service"  # payload service
-        assert call_args[0][2]["pii_redacted"] is False  # payload pii_redacted
-
-    @patch("app.services.storage_service.qdrant_service")
-    @patch("app.services.storage_service.embedding_service")
-    def test_end_to_end_ingestion(
-        self, mock_embedding_service, mock_qdrant_service, db_session: Session
-    ):
-        """Test end-to-end ingestion flow including PostgreSQL and Qdrant storage."""
-        # Mock embedding generation
-        mock_embedding = [0.2] * 1536
-        mock_embedding_result = {
-            "embedding": mock_embedding,
-            "model": "text-embedding-3-small",
-            "timestamp": datetime.utcnow(),
-            "cost_usd": 0.0001,
-            "tokens": 10,
-            "cached": False,
-        }
-        mock_embedding_service.generate_embedding.return_value = mock_embedding_result
-
-        # Mock Qdrant storage
-        mock_qdrant_service.store_vector.return_value = True
-        mock_qdrant_service.ensure_collection.return_value = True
-
+    def test_end_to_end_ingestion(self, db_session: Session):
+        """Test end-to-end ingestion through the PostgreSQL-only fast path."""
         raw_data = {
             "timestamp": "2024-01-15T10:30:45.123",
             "level": "INFO",
@@ -441,25 +385,13 @@ class TestIngestionFlow:
             "log_type": "json",
         }
 
-        # Process the log
         processed_log = ingestion_service.process_raw_log(raw_data)
         assert processed_log is not None
 
-        # Store it
         log_id = storage_service.save_log_entry(processed_log, db_session)
         assert log_id is not None
 
-        # Verify PostgreSQL storage
         saved_entry = db_session.query(LogEntry).filter(LogEntry.id == log_id).first()
         assert saved_entry is not None
         assert saved_entry.level == "INFO"
         assert saved_entry.service == "auth-service"
-
-        # Verify Qdrant vector storage was called
-        mock_embedding_service.generate_embedding.assert_called_once()
-        mock_qdrant_service.store_vector.assert_called_once()
-        call_args = mock_qdrant_service.store_vector.call_args
-        assert call_args[0][0] == log_id  # log_id
-        assert call_args[0][1] == mock_embedding  # embedding
-        assert call_args[0][2]["level"] == "INFO"  # payload level
-        assert call_args[0][2]["service"] == "auth-service"  # payload service
