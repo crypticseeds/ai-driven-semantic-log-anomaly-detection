@@ -65,7 +65,7 @@ Be thorough, technical, and actionable in your analysis."""
                 model=self.llm,
                 tools=tools,
                 system_prompt=system_prompt,
-                debug=True,  # Enable debug mode for verbose output
+                debug=settings.debug,
             )
 
             logger.info("Agent executor initialized successfully")
