@@ -4,6 +4,7 @@ from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import numpy as np
+import pytest
 from sqlalchemy.orm import Session
 
 from app.db.postgres import AnomalyResult, ClusteringMetadata, LogEntry
@@ -257,32 +258,67 @@ class TestClusteringService:
         assert metadata[1]["cluster_size"] == 4
         mock_db.commit.assert_called_once()
 
+    @pytest.mark.parametrize("inject_db", [True, False])
+    @patch("app.services.clustering_service.get_db")
     @patch("app.services.clustering_service.get_settings")
-    def test_get_cluster_info_not_found(self, mock_get_settings):
+    def test_get_cluster_info_not_found(self, mock_get_settings, mock_get_db, inject_db):
         """Test getting cluster info when cluster doesn't exist."""
         mock_settings = MagicMock()
         mock_get_settings.return_value = mock_settings
 
         service = ClusteringService()
         mock_db = MagicMock(spec=Session)
+        mock_get_db.return_value = iter([mock_db])
 
         # Mock query to return None
         mock_query = MagicMock()
         mock_query.filter.return_value.first.return_value = None
         mock_db.query.return_value = mock_query
 
-        result = service.get_cluster_info(999, db=mock_db)
+        result = service.get_cluster_info(999, db=mock_db if inject_db else None)
 
         assert result is None
+        if inject_db:
+            mock_get_db.assert_not_called()
+            mock_db.close.assert_not_called()
+        else:
+            mock_get_db.assert_called_once_with()
+            mock_db.close.assert_called_once_with()
 
+    @pytest.mark.parametrize("inject_db", [True, False])
+    @patch("app.services.clustering_service.get_db")
     @patch("app.services.clustering_service.get_settings")
-    def test_get_cluster_info_success(self, mock_get_settings):
+    def test_get_cluster_info_exception(self, mock_get_settings, mock_get_db, inject_db):
+        """Test session ownership when getting cluster info raises an exception."""
+        mock_settings = MagicMock()
+        mock_get_settings.return_value = mock_settings
+
+        service = ClusteringService()
+        mock_db = MagicMock(spec=Session)
+        mock_db.query.side_effect = RuntimeError("Database failure")
+        mock_get_db.return_value = iter([mock_db])
+
+        result = service.get_cluster_info(0, db=mock_db if inject_db else None)
+
+        assert result is None
+        if inject_db:
+            mock_get_db.assert_not_called()
+            mock_db.close.assert_not_called()
+        else:
+            mock_get_db.assert_called_once_with()
+            mock_db.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("inject_db", [True, False])
+    @patch("app.services.clustering_service.get_db")
+    @patch("app.services.clustering_service.get_settings")
+    def test_get_cluster_info_success(self, mock_get_settings, mock_get_db, inject_db):
         """Test getting cluster info successfully."""
         mock_settings = MagicMock()
         mock_get_settings.return_value = mock_settings
 
         service = ClusteringService()
         mock_db = MagicMock(spec=Session)
+        mock_get_db.return_value = iter([mock_db])
 
         # Mock ClusteringMetadata
         mock_metadata = MagicMock()
@@ -324,9 +360,15 @@ class TestClusteringService:
 
         mock_db.query.side_effect = query_side_effect
 
-        result = service.get_cluster_info(0, db=mock_db)
+        result = service.get_cluster_info(0, db=mock_db if inject_db else None)
 
         assert result is not None
         assert result["cluster_id"] == 0
         assert result["cluster_size"] == 5
         assert len(result["sample_logs"]) == 1
+        if inject_db:
+            mock_get_db.assert_not_called()
+            mock_db.close.assert_not_called()
+        else:
+            mock_get_db.assert_called_once_with()
+            mock_db.close.assert_called_once_with()
