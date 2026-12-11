@@ -74,8 +74,10 @@ class KafkaService:
         except (KafkaConnectionError, KafkaTimeoutError) as e:
             logger.warning(f"Kafka connection error during consumer initialization: {e}")
             self.consumer = None
-            if not retry:
+            if self._consumer_retry_count < MAX_RETRIES:
                 self._initialize_consumer(retry=True)
+            else:
+                logger.error("Max retries reached for consumer initialization")
         except Exception as e:
             logger.error(f"Failed to initialize Kafka consumer: {e}")
             self.consumer = None
@@ -106,8 +108,10 @@ class KafkaService:
         except (KafkaConnectionError, KafkaTimeoutError) as e:
             logger.warning(f"Kafka connection error during producer initialization: {e}")
             self.producer = None
-            if not retry:
+            if self._producer_retry_count < MAX_RETRIES:
                 self._initialize_producer(retry=True)
+            else:
+                logger.error("Max retries reached for producer initialization")
         except Exception as e:
             logger.error(f"Failed to initialize Kafka producer: {e}")
             self.producer = None
