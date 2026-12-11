@@ -25,9 +25,15 @@ class TestAgentTools:
             "embedding": [0.1] * 1536,
         }
 
-        # Mock Qdrant search
+        # Mock the actual Qdrant response shape, including missing and null payloads
         mock_qdrant.search_vectors.return_value = [
-            {"level": "INFO", "message": "Normal log", "service": "test"},
+            {
+                "id": "log-1",
+                "score": 0.98,
+                "payload": {"level": "INFO", "message": "Normal log", "service": "test"},
+            },
+            {"id": "log-2", "score": 0.75, "payload": None},
+            {"id": "log-3", "score": 0.7},
         ]
 
         # Mock LLM reasoning service
@@ -55,6 +61,16 @@ class TestAgentTools:
         assert "root_causes" in result
         assert "remediation_steps" in result
         assert "severity" in result
+        mock_llm.analyze_anomaly_with_root_cause.assert_called_once_with(
+            log_message="Error: Test error",
+            log_level="ERROR",
+            log_service="test-service",
+            context_logs=[
+                {"level": "INFO", "message": "Normal log", "service": "test"},
+                {"level": "N/A", "message": "", "service": "N/A"},
+                {"level": "N/A", "message": "", "service": "N/A"},
+            ],
+        )
 
     @patch("app.services.agent_tools.llm_reasoning_service")
     @patch("app.services.agent_tools.qdrant_service")
@@ -94,7 +110,17 @@ class TestAgentTools:
         }
 
         # Mock Qdrant search
-        mock_qdrant.search_vectors.return_value = []
+        mock_qdrant.search_vectors.return_value = [
+            {
+                "id": "log-1",
+                "score": 0.91,
+                "payload": {
+                    "level": "WARN",
+                    "message": "Similar warning",
+                    "service": "detector",
+                },
+            }
+        ]
 
         # Mock LLM reasoning service
         mock_llm.detect_anomaly.return_value = {
@@ -114,6 +140,12 @@ class TestAgentTools:
         assert result["is_anomaly"] is True
         assert result["confidence"] == 0.85
         assert "reasoning" in result
+        mock_llm.detect_anomaly.assert_called_once_with(
+            log_message="Error: Test error",
+            log_level="ERROR",
+            log_service=None,
+            context_logs=[{"level": "WARN", "message": "Similar warning"}],
+        )
 
     @patch("app.services.agent_tools.clustering_service")
     @patch("app.services.agent_tools.llm_reasoning_service")
@@ -134,7 +166,17 @@ class TestAgentTools:
         }
 
         # Mock Qdrant search
-        mock_qdrant.search_vectors.return_value = []
+        mock_qdrant.search_vectors.return_value = [
+            {
+                "id": "log-1",
+                "score": 0.88,
+                "payload": {
+                    "level": "INFO",
+                    "message": "Cluster member",
+                    "service": "cluster-service",
+                },
+            }
+        ]
 
         # Mock cluster info
         mock_clustering.get_cluster_info.return_value = {
@@ -166,6 +208,19 @@ class TestAgentTools:
         assert "explanation" in result
         assert "cluster_context" in result
         assert result["cluster_context"]["cluster_id"] == 1
+        mock_llm.analyze_anomaly_with_root_cause.assert_called_once_with(
+            log_message="Error: Test error",
+            log_level="ERROR",
+            log_service=None,
+            context_logs=[{"level": "INFO", "message": "Cluster member"}],
+            cluster_info={
+                "cluster_id": 1,
+                "cluster_size": 100,
+                "sample_logs": [
+                    {"level": "INFO", "message": "Normal log"},
+                ],
+            },
+        )
 
     @patch("app.services.agent_tools.get_db")
     @patch("app.services.agent_tools.embedding_service")
