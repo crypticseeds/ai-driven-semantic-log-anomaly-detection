@@ -61,8 +61,10 @@ class AnomalyDetectionService:
         Returns:
             Dictionary with anomaly detection results
         """
+        created_session = False
         if db is None:
             db = next(get_db())
+            created_session = True
 
         try:
             # Get all embeddings from Qdrant
@@ -172,7 +174,7 @@ class AnomalyDetectionService:
                 db.rollback()
             return {"anomalies": [], "total": 0, "method": "IsolationForest", "error": str(e)}
         finally:
-            if db:
+            if created_session and db:
                 db.close()
 
     def detect_with_zscore(
@@ -189,8 +191,10 @@ class AnomalyDetectionService:
         Returns:
             Dictionary with anomaly detection results
         """
+        created_session = False
         if db is None:
             db = next(get_db())
+            created_session = True
 
         try:
             # Get all embeddings
@@ -291,7 +295,7 @@ class AnomalyDetectionService:
                 db.rollback()
             return {"anomalies": [], "total": 0, "method": "Z-score", "error": str(e)}
         finally:
-            if db:
+            if created_session and db:
                 db.close()
 
     def detect_with_iqr(
@@ -308,8 +312,10 @@ class AnomalyDetectionService:
         Returns:
             Dictionary with anomaly detection results
         """
+        created_session = False
         if db is None:
             db = next(get_db())
+            created_session = True
 
         try:
             # Get all embeddings
@@ -421,7 +427,7 @@ class AnomalyDetectionService:
                 db.rollback()
             return {"anomalies": [], "total": 0, "method": "IQR", "error": str(e)}
         finally:
-            if db:
+            if created_session and db:
                 db.close()
 
     def score_log_entry(

@@ -3,7 +3,15 @@
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import pytest
+
 from app.services.anomaly_detection_service import AnomalyDetectionService
+
+BATCH_DETECTION_METHODS = (
+    "detect_with_isolation_forest",
+    "detect_with_zscore",
+    "detect_with_iqr",
+)
 
 
 class TestAnomalyDetectionService:
@@ -69,6 +77,7 @@ class TestAnomalyDetectionService:
         assert result["method"] == "IsolationForest"
         assert result["total"] >= 0  # May detect 0 or more anomalies
         assert "anomalies" in result
+        mock_db.close.assert_not_called()
 
     @patch("app.services.anomaly_detection_service.qdrant_service")
     @patch("app.services.anomaly_detection_service.get_db")
@@ -108,6 +117,7 @@ class TestAnomalyDetectionService:
         assert result["method"] == "Z-score"
         assert result["threshold"] == 3.0
         assert "anomalies" in result
+        mock_db.close.assert_not_called()
 
     @patch("app.services.anomaly_detection_service.qdrant_service")
     @patch("app.services.anomaly_detection_service.get_db")
@@ -146,6 +156,83 @@ class TestAnomalyDetectionService:
         assert result["method"] == "IQR"
         assert result["multiplier"] == 1.5
         assert "anomalies" in result
+        mock_db.close.assert_not_called()
+
+    @pytest.mark.parametrize("method_name", BATCH_DETECTION_METHODS)
+    @pytest.mark.parametrize("inject_db", [False, True], ids=["internal", "injected"])
+    @patch("app.services.anomaly_detection_service.qdrant_service")
+    @patch("app.services.anomaly_detection_service.get_db")
+    def test_batch_session_ownership_on_early_return(
+        self, mock_get_db, mock_qdrant, inject_db, method_name
+    ):
+        """Test session cleanup when batch detection returns before processing."""
+        mock_qdrant.get_all_embeddings.return_value = []
+        mock_db = MagicMock()
+        mock_get_db.return_value = iter([mock_db])
+
+        service = AnomalyDetectionService()
+        kwargs = {"db": mock_db} if inject_db else {}
+        result = getattr(service, method_name)(**kwargs)
+
+        assert result["total"] == 0
+        mock_db.commit.assert_not_called()
+        mock_db.rollback.assert_not_called()
+        if inject_db:
+            mock_get_db.assert_not_called()
+            mock_db.close.assert_not_called()
+        else:
+            mock_get_db.assert_called_once_with()
+            mock_db.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("method_name", BATCH_DETECTION_METHODS)
+    @pytest.mark.parametrize("inject_db", [False, True], ids=["internal", "injected"])
+    @patch("app.services.anomaly_detection_service.qdrant_service")
+    @patch("app.services.anomaly_detection_service.get_db")
+    def test_batch_session_ownership_on_exception(
+        self, mock_get_db, mock_qdrant, inject_db, method_name
+    ):
+        """Test session cleanup when batch detection fails."""
+        mock_qdrant.get_all_embeddings.side_effect = RuntimeError("detection failure")
+        mock_db = MagicMock()
+        mock_get_db.return_value = iter([mock_db])
+
+        service = AnomalyDetectionService()
+        kwargs = {"db": mock_db} if inject_db else {}
+        result = getattr(service, method_name)(**kwargs)
+
+        assert result["error"] == "detection failure"
+        mock_db.rollback.assert_called_once_with()
+        mock_db.commit.assert_not_called()
+        if inject_db:
+            mock_get_db.assert_not_called()
+            mock_db.close.assert_not_called()
+        else:
+            mock_get_db.assert_called_once_with()
+            mock_db.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("method_name", BATCH_DETECTION_METHODS)
+    @patch("app.services.anomaly_detection_service.qdrant_service")
+    @patch("app.services.anomaly_detection_service.get_db")
+    def test_batch_internal_session_closes_after_success(
+        self, mock_get_db, mock_qdrant, method_name
+    ):
+        """Test that an internally created session closes once after a commit."""
+        vector_values = [0.0, 1.0, 2.0, 10.0]
+        mock_qdrant.get_all_embeddings.return_value = [
+            {"id": str(uuid4()), "vector": [value]} for value in vector_values
+        ]
+        mock_db = MagicMock()
+        mock_get_db.return_value = iter([mock_db])
+        mock_db.query.return_value.filter.return_value.all.return_value = []
+        mock_db.query.return_value.filter.return_value.first.return_value = None
+
+        service = AnomalyDetectionService()
+        result = getattr(service, method_name)()
+
+        assert "error" not in result
+        mock_db.commit.assert_called_once_with()
+        mock_db.rollback.assert_not_called()
+        mock_db.close.assert_called_once_with()
 
     @patch("app.services.anomaly_detection_service.qdrant_service")
     @patch("app.services.anomaly_detection_service.get_db")
@@ -249,6 +336,7 @@ class TestAnomalyDetectionService:
         # ERROR logs with same score should be more likely to be flagged than INFO logs
         assert result["method"] == "IsolationForest"
         assert "anomalies" in result
+        mock_db.close.assert_not_called()
 
         # Collect anomaly log IDs from the result
         anomaly_ids = [str(anomaly["log_id"]) for anomaly in result["anomalies"]]
