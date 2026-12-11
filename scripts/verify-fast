@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Fast local checks for agent-managed changes. CI remains the full test gate.
+set -euo pipefail
+
+repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$repo_root"
+
+for test_path in "$@"; do
+    if [[ "$test_path" != backend/tests/test_*.py && "$test_path" != backend/tests/*/test_*.py ]]; then
+        printf 'verify-fast: expected an existing backend test file, got %s\n' "$test_path" >&2
+        exit 2
+    fi
+    if [[ ! -f "$test_path" ]]; then
+        printf 'verify-fast: test file does not exist: %s\n' "$test_path" >&2
+        exit 2
+    fi
+done
+
+# Never auto-sync the application stack on the low-resource agent box.
+uv run --no-sync --no-env-file ruff check backend/
+uv run --no-sync --no-env-file ruff format backend/ --check --diff
+
+if (( $# > 0 )); then
+    uv run --no-sync --no-env-file python -m pytest --tb=short -q -- "$@"
+fi
