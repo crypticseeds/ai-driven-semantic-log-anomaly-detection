@@ -3,7 +3,7 @@ import json
 import sys
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import pytest
 
@@ -14,11 +14,7 @@ if str(backend_dir) not in sys.path:
 
 kafka_service_module = importlib.import_module("app.services.kafka_service")
 
-from app.services.kafka_service import (  # noqa: E402
-    KafkaService,
-    json_serializer,
-    kafka_service,
-)
+from app.services.kafka_service import KafkaService, json_serializer  # noqa: E402
 
 
 @pytest.fixture(autouse=True)
@@ -66,8 +62,8 @@ class TestKafkaService:
     @pytest.fixture(autouse=True)
     def mock_sleep(self):
         """Mock time.sleep to avoid waiting in tests."""
-        with patch("app.services.kafka_service.time.sleep"):
-            yield
+        with patch("app.services.kafka_service.time.sleep") as mock_sleep:
+            yield mock_sleep
 
     @patch("app.services.kafka_service.KafkaConsumer")
     @patch("app.services.kafka_service.KafkaProducer")
@@ -89,8 +85,10 @@ class TestKafkaService:
 
     @patch("app.services.kafka_service.KafkaConsumer")
     @patch("app.services.kafka_service.KafkaProducer")
-    def test_initialization_connection_error(self, mock_producer_class, mock_consumer_class):
-        """Test initialization with connection error."""
+    def test_initialization_connection_error(
+        self, mock_producer_class, mock_consumer_class, mock_sleep
+    ):
+        """Test that persistent connection errors exhaust all initialization retries."""
         from kafka.errors import KafkaConnectionError
 
         mock_consumer_class.side_effect = KafkaConnectionError("Connection failed")
@@ -98,9 +96,74 @@ class TestKafkaService:
 
         service = KafkaService()
 
-        # Should retry but eventually fail
-        assert service.consumer is None or service.consumer is not None
-        assert service.producer is None or service.producer is not None
+        max_retries = kafka_service_module.MAX_RETRIES
+        assert mock_consumer_class.call_count == max_retries + 1
+        assert mock_producer_class.call_count == max_retries + 1
+        assert service._consumer_retry_count == max_retries
+        assert service._producer_retry_count == max_retries
+        assert service.consumer is None
+        assert service.producer is None
+        assert mock_sleep.call_count == max_retries * 2
+        mock_sleep.assert_has_calls(
+            [call(kafka_service_module.CONNECTION_RETRY_DELAY)] * (max_retries * 2)
+        )
+
+    @patch("app.services.kafka_service.KafkaConsumer")
+    @patch("app.services.kafka_service.KafkaProducer")
+    def test_consumer_initialization_succeeds_after_two_failures(
+        self, mock_producer_class, mock_consumer_class, mock_sleep
+    ):
+        """Test consumer initialization succeeds on the third attempt."""
+        from kafka.errors import KafkaConnectionError
+
+        mock_consumer = Mock()
+        mock_consumer.topics.return_value = set()
+        mock_consumer_class.side_effect = [
+            KafkaConnectionError("Connection failed"),
+            KafkaConnectionError("Connection failed"),
+            mock_consumer,
+        ]
+        mock_producer_class.return_value = Mock()
+
+        service = KafkaService()
+
+        assert mock_consumer_class.call_count == 3
+        mock_producer_class.assert_called_once()
+        assert service.consumer is mock_consumer
+        assert service._consumer_retry_count == 0
+        assert mock_sleep.call_args_list == [
+            call(kafka_service_module.CONNECTION_RETRY_DELAY),
+            call(kafka_service_module.CONNECTION_RETRY_DELAY),
+        ]
+
+    @patch("app.services.kafka_service.KafkaConsumer")
+    @patch("app.services.kafka_service.KafkaProducer")
+    def test_producer_initialization_succeeds_after_two_failures(
+        self, mock_producer_class, mock_consumer_class, mock_sleep
+    ):
+        """Test producer initialization succeeds on the third attempt."""
+        from kafka.errors import KafkaConnectionError
+
+        mock_consumer = Mock()
+        mock_consumer.topics.return_value = set()
+        mock_consumer_class.return_value = mock_consumer
+        mock_producer = Mock()
+        mock_producer_class.side_effect = [
+            KafkaConnectionError("Connection failed"),
+            KafkaConnectionError("Connection failed"),
+            mock_producer,
+        ]
+
+        service = KafkaService()
+
+        mock_consumer_class.assert_called_once()
+        assert mock_producer_class.call_count == 3
+        assert service.producer is mock_producer
+        assert service._producer_retry_count == 0
+        assert mock_sleep.call_args_list == [
+            call(kafka_service_module.CONNECTION_RETRY_DELAY),
+            call(kafka_service_module.CONNECTION_RETRY_DELAY),
+        ]
 
     @patch("app.services.kafka_service.KafkaConsumer")
     @patch("app.services.kafka_service.KafkaProducer")
@@ -319,7 +382,7 @@ class TestKafkaService:
 
         # Accessing a method should trigger lazy initialization
         assert kafka_service_module._kafka_service_instance is None
-        result = kafka_service.is_consumer_healthy()
+        result = kafka_service_module.kafka_service.is_consumer_healthy()
         assert kafka_service_module._kafka_service_instance is not None
 
         # Verify the method was called on the actual instance
