@@ -3,6 +3,7 @@
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.db.session import get_db
@@ -122,6 +123,90 @@ class TestAgentEndpoints:
             assert "explanation" in data
         finally:
             # Clean up dependency override
+            app.dependency_overrides.pop(get_db, None)
+
+    @pytest.mark.parametrize(
+        ("cluster_id", "use_cluster_tool"),
+        [(0, True), (2, True), (None, False), (-1, False)],
+    )
+    @patch("app.api.v1.agent.analyze_anomaly_tool")
+    @patch("app.api.v1.agent.analyze_anomaly_with_cluster_context")
+    def test_analyze_anomaly_by_id_cluster_routing(
+        self, mock_cluster_tool, mock_generic_tool, cluster_id, use_cluster_tool
+    ):
+        """Test by-ID analysis routes valid cluster IDs, including zero."""
+        from datetime import datetime
+
+        from app.db.postgres import AnomalyResult, LogEntry
+
+        log_id = uuid4()
+        mock_db = MagicMock()
+        mock_log_entry = LogEntry(
+            id=log_id,
+            timestamp=datetime.now(),
+            level="ERROR",
+            service="test-service",
+            message="Error: Test error",
+            raw_log="raw",
+        )
+        mock_anomaly_result = AnomalyResult(
+            id=uuid4(),
+            log_entry_id=log_id,
+            anomaly_score=0.9,
+            is_anomaly=True,
+            detection_method="HDBSCAN",
+            cluster_id=cluster_id,
+        )
+
+        mock_log_query = MagicMock()
+        mock_log_query.filter.return_value.first.return_value = mock_log_entry
+        mock_anomaly_query = MagicMock()
+        mock_anomaly_query.filter.return_value.first.return_value = mock_anomaly_result
+
+        def query_side_effect(model):
+            if model == LogEntry:
+                return mock_log_query
+            if model == AnomalyResult:
+                return mock_anomaly_query
+            return MagicMock()
+
+        mock_db.query.side_effect = query_side_effect
+
+        def override_get_db():
+            yield mock_db
+
+        app.dependency_overrides[get_db] = override_get_db
+
+        try:
+            mock_cluster_tool.invoke.return_value = {"explanation": "Cluster explanation"}
+            mock_generic_tool.invoke.return_value = {"explanation": "Generic explanation"}
+
+            response = client.post(f"/api/v1/agent/analyze-anomaly/{log_id}")
+
+            assert response.status_code == 200
+            if use_cluster_tool:
+                mock_cluster_tool.invoke.assert_called_once_with(
+                    {
+                        "log_message": "Error: Test error",
+                        "cluster_id": cluster_id,
+                        "log_level": "ERROR",
+                        "log_service": "test-service",
+                    }
+                )
+                mock_generic_tool.invoke.assert_not_called()
+                assert response.json()["explanation"] == "Cluster explanation"
+            else:
+                mock_generic_tool.invoke.assert_called_once_with(
+                    {
+                        "log_message": "Error: Test error",
+                        "log_level": "ERROR",
+                        "log_service": "test-service",
+                        "include_root_cause": True,
+                    }
+                )
+                mock_cluster_tool.invoke.assert_not_called()
+                assert response.json()["explanation"] == "Generic explanation"
+        finally:
             app.dependency_overrides.pop(get_db, None)
 
     @patch("app.api.v1.agent.analyze_anomaly_tool")
