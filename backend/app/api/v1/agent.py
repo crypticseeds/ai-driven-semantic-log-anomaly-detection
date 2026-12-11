@@ -167,11 +167,15 @@ async def agent_analyze_anomaly_by_id(
             anomaly_result = (
                 db.query(AnomalyResult).filter(AnomalyResult.log_entry_id == log_id).first()
             )
-            if anomaly_result and anomaly_result.cluster_id and anomaly_result.cluster_id != -1:
+            if (
+                anomaly_result
+                and anomaly_result.cluster_id is not None
+                and anomaly_result.cluster_id != -1
+            ):
                 cluster_id = anomaly_result.cluster_id
 
         # Use cluster context if available
-        if cluster_id and use_cluster_context:
+        if cluster_id is not None and use_cluster_context:
             result = analyze_anomaly_with_cluster_context.invoke(
                 {
                     "log_message": log_entry.message,
