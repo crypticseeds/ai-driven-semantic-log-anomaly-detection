@@ -23,6 +23,8 @@ A production-ready log analysis platform that combines semantic search, machine 
 - **Prometheus & Grafana** - Metrics collection and visualization
 - **Tempo** - Distributed tracing backend
 
+Next.js, Prometheus, Grafana and Tempo are optional here; their Compose service definitions are commented out in the Quick Start configuration.
+
 ## Architecture Overview
 
 ### Log Processing Pipeline
@@ -50,7 +52,7 @@ Apache Kafka serves as the central message broker for asynchronous log processin
   - Consumer group: `log-processor-group`
   - Automatic topic creation via initialization script
 
-- **Kafbat UI:** Kafka UI integrated for topic monitoring, message browsing, and consumer group management.
+- **Kafbat UI (optional):** Kafka UI for topic monitoring, message browsing, and consumer group management; its Compose service is commented out by default.
 
 The ingestion service consumes from `logs-raw`, processes each message through the pipeline (PII redaction, metadata extraction, embedding generation), and publishes processed logs to `logs-processed` for downstream consumers.
 
@@ -134,8 +136,10 @@ The following service definitions are commented out in `infra/docker-compose.yml
 | Next.js Frontend | 3000      | 3000           | http://localhost:3000               |
 | Grafana         | 3001      | 3000           | http://localhost:3001 (admin/admin) |
 | Prometheus      | 9090      | 9090           | http://localhost:9090               |
-| Tempo           | 3200      | 3200           | http://localhost:3200               |
+| Tempo           | 3200, 4317, 4318 | 3200, 4317, 4318 | http://localhost:3200          |
 | Kafbat UI       | 8080      | 8080           | http://localhost:8080               |
+| Langfuse        | 3002      | 3000           | http://localhost:3002               |
+| Ollama          | 11434     | 11434          | http://localhost:11434              |
 
 ## Key Features
 
@@ -240,9 +244,9 @@ infra/
 
 ## Monitoring & Observability
 
-- **Metrics**: Prometheus collects application and infrastructure metrics
-- **Visualization**: Grafana dashboards for log volume, anomaly rates, and system health
-- **Tracing**: OpenTelemetry distributed tracing with Tempo backend
+- **Metrics**: Prometheus collects application and infrastructure metrics when its optional Compose service is enabled
+- **Visualization**: Grafana dashboards for log volume, anomaly rates, and system health when its optional Compose service is enabled
+- **Tracing**: OpenTelemetry distributed tracing with Tempo backend when its optional Compose service is enabled
 - **LLM Observability**: Langfuse tracks LLM calls, costs, and prompt performance
 
 ## Contributing
