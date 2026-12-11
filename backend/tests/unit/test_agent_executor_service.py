@@ -2,23 +2,27 @@
 
 from unittest.mock import MagicMock, patch
 
+import pytest
+
 from app.services.agent_executor_service import AgentExecutorService
 
 
 class TestAgentExecutorService:
     """Unit tests for agent executor service."""
 
+    @pytest.mark.parametrize("debug", [False, True], ids=["debug-disabled", "debug-enabled"])
     @patch("app.services.agent_executor_service.create_agent")
     @patch("app.services.agent_executor_service.get_agent_tools")
     @patch("app.services.agent_executor_service.ChatOpenAI")
     @patch("app.services.agent_executor_service.get_settings")
     def test_agent_executor_initialization(
-        self, mock_get_settings, mock_llm, mock_get_tools, mock_create_agent
+        self, mock_get_settings, mock_llm, mock_get_tools, mock_create_agent, debug
     ):
-        """Test agent executor service initialization."""
+        """Test agent executor service initialization with configured debug mode."""
         # Mock settings - must return a mock with openai_api_key attribute
         mock_settings_obj = MagicMock()
         mock_settings_obj.openai_api_key = "test-key"
+        mock_settings_obj.debug = debug
         mock_get_settings.return_value = mock_settings_obj
 
         # Mock tools
@@ -37,6 +41,7 @@ class TestAgentExecutorService:
         assert service.llm is not None
         assert service.executor is not None
         assert service.is_available() is True
+        assert mock_create_agent.call_args.kwargs["debug"] is debug
 
     @patch("app.config.get_settings")
     def test_agent_executor_no_api_key(self, mock_settings):
