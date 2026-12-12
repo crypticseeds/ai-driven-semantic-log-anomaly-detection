@@ -7,7 +7,7 @@ import time
 from datetime import date, datetime
 from typing import Any
 
-from openai import OpenAI, RateLimitError
+from openai import RateLimitError
 
 from app.config import get_settings
 from app.observability.metrics import (
@@ -20,7 +20,9 @@ from app.observability.metrics import (
     openai_embeddings_total,
     openai_rate_limit_errors_total,
 )
+from app.observability.otel import get_openai_class
 
+LangfuseOpenAI = get_openai_class()
 logger = logging.getLogger(__name__)
 
 # OpenAI text-embedding-3-small pricing (per 1K tokens)
@@ -62,7 +64,8 @@ class EmbeddingService:
             logger.warning("OpenAI API key not configured. Embeddings will not work.")
             self.client = None
         else:
-            self.client = OpenAI(api_key=settings.openai_api_key)
+            # Langfuse wraps the same OpenAI API and activates when setup completes.
+            self.client = LangfuseOpenAI(api_key=settings.openai_api_key)
         self.model = "text-embedding-3-small"
         self.vector_size = 1536
 

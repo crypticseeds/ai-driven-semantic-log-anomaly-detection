@@ -24,7 +24,7 @@ class TestEmbeddingService:
         get_settings.cache_clear()
         with (
             patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
-            patch("app.services.embedding_service.OpenAI") as mock_openai,
+            patch("app.services.embedding_service.LangfuseOpenAI") as mock_openai,
         ):
             service = EmbeddingService()
             assert service.client is not None
@@ -38,7 +38,7 @@ class TestEmbeddingService:
         result = service.generate_embedding("test text")
         assert result is None
 
-    @patch("app.services.embedding_service.OpenAI")
+    @patch("app.services.embedding_service.LangfuseOpenAI")
     def test_generate_embedding_success(self, mock_openai_class):
         """Test successful embedding generation."""
         # Mock OpenAI client
@@ -68,7 +68,7 @@ class TestEmbeddingService:
                 model="text-embedding-3-small", input="test text"
             )
 
-    @patch("app.services.embedding_service.OpenAI")
+    @patch("app.services.embedding_service.LangfuseOpenAI")
     def test_generate_embedding_error(self, mock_openai_class):
         """Test embedding generation with error."""
         mock_client = MagicMock()
@@ -82,7 +82,7 @@ class TestEmbeddingService:
 
             assert result is None
 
-    @patch("app.services.embedding_service.OpenAI")
+    @patch("app.services.embedding_service.LangfuseOpenAI")
     def test_generate_embeddings_batch_success(self, mock_openai_class):
         """Test successful batch embedding generation."""
         mock_client = MagicMock()
@@ -127,7 +127,7 @@ class TestEmbeddingService:
         get_settings.cache_clear()
         with (
             patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
-            patch("app.services.embedding_service.OpenAI") as mock_openai_class,
+            patch("app.services.embedding_service.LangfuseOpenAI") as mock_openai_class,
         ):
             mock_client = MagicMock()
             mock_response = MagicMock()

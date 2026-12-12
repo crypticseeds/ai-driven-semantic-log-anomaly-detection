@@ -24,13 +24,13 @@ class TestLLMReasoningService:
         get_settings.cache_clear()
         with (
             patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}),
-            patch("app.services.llm_reasoning_service.OpenAI") as mock_openai,
+            patch("app.services.llm_reasoning_service.LangfuseOpenAI") as mock_openai,
         ):
             service = LLMReasoningService()
             assert service.client is not None
             mock_openai.assert_called_once_with(api_key="test-key")
 
-    @patch("app.services.llm_reasoning_service.OpenAI")
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
     def test_analyze_anomaly_success(self, mock_openai_class):
         """Test successful anomaly analysis."""
         mock_client = MagicMock()
@@ -64,7 +64,7 @@ class TestLLMReasoningService:
             result = service.analyze_anomaly("test message")
             assert result is None
 
-    @patch("app.services.llm_reasoning_service.OpenAI")
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
     def test_analyze_anomaly_with_context(self, mock_openai_class):
         """Test anomaly analysis with context logs."""
         mock_client = MagicMock()
@@ -94,7 +94,7 @@ class TestLLMReasoningService:
             call_args = mock_client.chat.completions.create.call_args
             assert call_args is not None
 
-    @patch("app.services.llm_reasoning_service.OpenAI")
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
     def test_analyze_anomalies_batch(self, mock_openai_class):
         """Test batch anomaly analysis."""
         mock_client = MagicMock()
@@ -120,7 +120,7 @@ class TestLLMReasoningService:
             assert "1" in results
             assert "2" in results
 
-    @patch("app.services.llm_reasoning_service.OpenAI")
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
     def test_analyze_anomaly_with_root_cause(self, mock_openai_class):
         """Test root cause analysis with structured output."""
         mock_client = MagicMock()
@@ -180,7 +180,7 @@ class TestLLMReasoningService:
             assert len(result["remediation_steps"]) > 0
             mock_client.chat.completions.create.assert_called_once()
 
-    @patch("app.services.llm_reasoning_service.OpenAI")
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
     def test_analyze_anomaly_with_root_cause_json_error_fallback(self, mock_openai_class):
         """Test root cause analysis falls back on JSON parse error."""
         mock_client = MagicMock()

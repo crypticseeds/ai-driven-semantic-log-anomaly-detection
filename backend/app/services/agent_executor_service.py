@@ -1,6 +1,7 @@
 """Agent executor service for root cause analysis using LangChain."""
 
 import logging
+from contextlib import nullcontext
 from typing import Any
 
 from langchain.agents.factory import create_agent
@@ -8,6 +9,7 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 
 from app.config import get_settings
+from app.observability.otel import get_langfuse_client
 from app.services.agent_tools import get_agent_tools
 
 logger = logging.getLogger(__name__)
@@ -102,28 +104,45 @@ Be thorough, technical, and actionable in your analysis."""
                 context_str = "\n".join([f"{k}: {v}" for k, v in context.items()])
                 input_text = f"{query}\n\nContext:\n{context_str}"
 
-            # Execute agent using new LangChain 1.x API
-            # The new API expects messages in the input
-            result = self.executor.invoke({"messages": [HumanMessage(content=input_text)]})
+            # The OpenAI integration records each model call. Add one surrounding
+            # agent observation rather than a second callback-generated model trace.
+            langfuse_client = get_langfuse_client()
+            observation_context = (
+                langfuse_client.start_as_current_observation(
+                    name="root-cause-analysis",
+                    as_type="agent",
+                    input=input_text,
+                )
+                if langfuse_client is not None
+                else nullcontext()
+            )
+            with observation_context as observation:
+                result = self.executor.invoke(
+                    {"messages": [HumanMessage(content=input_text)]},
+                    config={},
+                )
 
-            # Extract response from the new format
-            # In LangChain 1.x, the response is in messages format
-            output = ""
-            if "messages" in result:
-                # Get the last AI message
-                for msg in reversed(result["messages"]):
-                    if hasattr(msg, "content") and msg.content:
-                        output = msg.content
-                        break
-                    elif isinstance(msg, dict) and "content" in msg:
-                        output = msg["content"]
-                        break
+                # Extract response from the new format
+                # In LangChain 1.x, the response is in messages format
+                output = ""
+                if "messages" in result:
+                    # Get the last AI message
+                    for msg in reversed(result["messages"]):
+                        if hasattr(msg, "content") and msg.content:
+                            output = msg.content
+                            break
+                        elif isinstance(msg, dict) and "content" in msg:
+                            output = msg["content"]
+                            break
 
-            return {
-                "response": output or str(result),
-                "intermediate_steps": result.get("intermediate_steps", []),
-                "query": query,
-            }
+                if observation is not None:
+                    observation.update(output=output or str(result))
+
+                return {
+                    "response": output or str(result),
+                    "intermediate_steps": result.get("intermediate_steps", []),
+                    "query": query,
+                }
 
         except Exception as e:
             logger.error(f"Error executing agent: {e}", exc_info=True)
