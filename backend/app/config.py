@@ -164,6 +164,22 @@ class Settings(BaseSettings):
         default=None,
         description="Sentry DSN for error monitoring",
     )
+    sentry_environment: str = Field(
+        default="production",
+        description="Sentry environment tag",
+    )
+    sentry_traces_sample_rate: float = Field(
+        default=0.05,
+        ge=0.0,
+        le=1.0,
+        description="Sentry transaction sampling rate",
+    )
+    sentry_profile_session_sample_rate: float = Field(
+        default=0.0,
+        ge=0.0,
+        le=1.0,
+        description="Sentry profile sampling rate (disabled by default)",
+    )
 
     # HDBSCAN Clustering
     hdbscan_min_cluster_size: int = Field(

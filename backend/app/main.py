@@ -58,25 +58,33 @@ def _sanitize_headers(headers: dict[str, str]) -> dict[str, str]:
     return sanitized
 
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 
-# Initialize Sentry SDK before FastAPI app
-if settings.sentry_dsn:
+
+def configure_sentry() -> None:
+    """Initialize privacy-preserving, cost-bounded Sentry monitoring."""
+    if not settings.sentry_dsn:
+        logger.warning("Sentry DSN not configured, skipping Sentry initialization")
+        return
+
     sentry_sdk.init(
         dsn=settings.sentry_dsn,
-        send_default_pii=True,
+        send_default_pii=False,
         enable_logs=True,
-        traces_sample_rate=1.0,
-        profile_session_sample_rate=1.0,
+        traces_sample_rate=settings.sentry_traces_sample_rate,
+        profile_session_sample_rate=settings.sentry_profile_session_sample_rate,
         profile_lifecycle="trace",
+        environment=settings.sentry_environment,
+        release=f"{settings.otel_service_name}@{settings.app_version}",
     )
     # Configure Python logging to forward to Sentry
     logging.basicConfig(level=logging.INFO)
-    logger = logging.getLogger(__name__)
     logger.info("Sentry SDK initialized successfully")
-else:
-    logger = logging.getLogger(__name__)
-    logger.warning("Sentry DSN not configured, skipping Sentry initialization")
+
+
+# Initialize Sentry SDK before FastAPI app
+configure_sentry()
 
 
 @asynccontextmanager
@@ -412,13 +420,3 @@ async def root():
             "developedBy": settings.developer_name,
         }
     )
-
-
-@app.get("/sentry-debug")
-async def trigger_error():
-    """Sentry debug endpoint to verify setup.
-
-    This endpoint intentionally triggers a division by zero error
-    to test Sentry error monitoring integration.
-    """
-    division_by_zero = 1 / 0  # noqa: F841
