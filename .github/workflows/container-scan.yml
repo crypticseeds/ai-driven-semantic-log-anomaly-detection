@@ -83,7 +83,27 @@ jobs:
           severity: "CRITICAL,HIGH"
           limit-severities-for-sarif: true
           exit-code: "1"
-          scanners: "vuln,config,secret"
+          scanners: "vuln,misconfig,secret"
+
+      - name: Summarize findings without matched content
+        if: always() && hashFiles(format('trivy-results-{0}.sarif', matrix.dockerfile.name)) != ''
+        env:
+          SARIF_FILE: trivy-results-${{ matrix.dockerfile.name }}.sarif
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          with open(os.environ["SARIF_FILE"]) as sarif_file:
+              report = json.load(sarif_file)
+          for run in report.get("runs", []):
+              for result in run.get("results", []):
+                  locations = [
+                      f"{location['physicalLocation']['artifactLocation']['uri']}:{location['physicalLocation'].get('region', {}).get('startLine', '')}"
+                      for location in result.get("locations", [])
+                  ]
+                  print(f"{result.get('ruleId', 'unknown')}: {', '.join(locations)}")
+          PY
 
       - name: Upload Trivy results to GitHub Security
         uses: github/codeql-action/upload-sarif@v4
@@ -113,7 +133,24 @@ jobs:
           severity: "CRITICAL,HIGH"
           limit-severities-for-sarif: true
           exit-code: "1"
-          scanners: "vuln,config,secret"
+          scanners: "vuln,misconfig,secret"
+
+      - name: Summarize filesystem findings without matched content
+        if: always() && hashFiles('trivy-fs-results.sarif') != ''
+        run: |
+          python - <<'PY'
+          import json
+
+          with open("trivy-fs-results.sarif") as sarif_file:
+              report = json.load(sarif_file)
+          for run in report.get("runs", []):
+              for result in run.get("results", []):
+                  locations = [
+                      f"{location['physicalLocation']['artifactLocation']['uri']}:{location['physicalLocation'].get('region', {}).get('startLine', '')}"
+                      for location in result.get("locations", [])
+                  ]
+                  print(f"{result.get('ruleId', 'unknown')}: {', '.join(locations)}")
+          PY
 
       - name: Upload Trivy filesystem results to GitHub Security
         uses: github/codeql-action/upload-sarif@v4
