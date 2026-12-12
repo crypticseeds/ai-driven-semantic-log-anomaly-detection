@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db.postgres import AnomalyResult, LogEntry
 from app.db.session import get_db
+from app.services.embedding_service import embedding_service
 from app.services.qdrant_service import qdrant_service
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ class AnomalyDetectionService:
         """Initialize anomaly detection service."""
         self.settings = get_settings()
         self.qdrant_service = qdrant_service
+        self.embedding_service = embedding_service
 
     def detect_with_isolation_forest(
         self,
@@ -430,6 +432,112 @@ class AnomalyDetectionService:
             if created_session and db:
                 db.close()
 
+    def _score_vector(
+        self,
+        vector: np.ndarray,
+        method: str,
+        log_level: str,
+    ) -> dict[str, Any] | None:
+        """Score a vector against existing embeddings without database writes."""
+        all_embeddings_data = self.qdrant_service.get_all_embeddings()
+        if not all_embeddings_data or len(all_embeddings_data) < 2:
+            logger.warning("Not enough embeddings for real-time scoring")
+            return None
+
+        all_vectors = np.array([emb["vector"] for emb in all_embeddings_data if emb.get("vector")])
+        statistical_anomaly = False
+        normalized_score = 0.0
+        level_weight = LOG_LEVEL_ANOMALY_WEIGHTS.get(log_level, DEFAULT_LEVEL_WEIGHT)
+
+        if method == "IsolationForest":
+            isolation_forest = IsolationForest(contamination=0.1, random_state=42)
+            all_vectors_with_new = np.vstack([all_vectors, vector.reshape(1, -1)])
+            predictions = isolation_forest.fit_predict(all_vectors_with_new)
+            score = isolation_forest.score_samples(vector.reshape(1, -1))[0]
+            statistical_anomaly = bool(predictions[-1] == -1)
+            normalized_score = -score
+            all_scores = -isolation_forest.score_samples(all_vectors)
+            median_score = float(np.median(all_scores))
+            level_adjusted_threshold = (
+                median_score / level_weight if level_weight > 0 else float("inf")
+            )
+            is_anomaly = statistical_anomaly and (
+                level_weight >= 0.8 or normalized_score > level_adjusted_threshold
+            )
+        elif method == "Z-score":
+            centroid = np.mean(all_vectors, axis=0)
+            distance = np.linalg.norm(vector - centroid)
+            mean_distance = np.mean(np.linalg.norm(all_vectors - centroid, axis=1))
+            std_distance = np.std(np.linalg.norm(all_vectors - centroid, axis=1))
+            if std_distance == 0:
+                return None
+            z_score = abs((distance - mean_distance) / std_distance)
+            normalized_score = z_score
+            threshold = 3.0
+            statistical_anomaly = bool(z_score > threshold)
+            level_adjusted_threshold = (
+                threshold / level_weight if level_weight > 0 else float("inf")
+            )
+            is_anomaly = statistical_anomaly and (
+                level_weight >= 0.8 or z_score > level_adjusted_threshold
+            )
+        elif method == "IQR":
+            centroid = np.mean(all_vectors, axis=0)
+            distances = np.linalg.norm(all_vectors - centroid, axis=1)
+            distance = np.linalg.norm(vector - centroid)
+            q1 = np.percentile(distances, 25)
+            q3 = np.percentile(distances, 75)
+            iqr = q3 - q1
+            if iqr == 0:
+                return None
+            lower_bound = q1 - 1.5 * iqr
+            upper_bound = q3 + 1.5 * iqr
+            statistical_anomaly = bool(distance < lower_bound or distance > upper_bound)
+            if distance < lower_bound:
+                normalized_score = (lower_bound - distance) / iqr
+            elif distance > upper_bound:
+                normalized_score = (distance - upper_bound) / iqr
+            else:
+                normalized_score = 0.0
+            level_adjusted_score_threshold = (
+                1.0 / level_weight if level_weight > 0 else float("inf")
+            )
+            is_anomaly = statistical_anomaly and (
+                level_weight >= 0.8 or normalized_score > level_adjusted_score_threshold
+            )
+        else:
+            logger.error(f"Unknown detection method: {method}")
+            return None
+
+        return {
+            "anomaly_score": float(normalized_score),
+            "is_anomaly": is_anomaly,
+            "method": method,
+        }
+
+    def score_text(
+        self,
+        log_message: str,
+        log_level: str = "INFO",
+        method: str = "IsolationForest",
+    ) -> dict[str, Any] | None:
+        """Infer anomaly status for text without persisting a log or writing to Qdrant."""
+        try:
+            embedding_result = self.embedding_service.generate_embedding(log_message)
+            if not embedding_result or not embedding_result.get("embedding"):
+                return None
+            score = self._score_vector(
+                np.array(embedding_result["embedding"]),
+                method,
+                log_level.upper(),
+            )
+            if score is not None:
+                score["confidence"] = min(1.0, max(0.0, score["anomaly_score"]))
+            return score
+        except Exception as e:
+            logger.error(f"Error in text inference: {e}", exc_info=True)
+            return None
+
     def score_log_entry(
         self,
         log_id: UUID,
@@ -468,89 +576,12 @@ class AnomalyDetectionService:
                 return None
 
             log_level = log_entry.level.upper() if log_entry.level else "INFO"
-            level_weight = LOG_LEVEL_ANOMALY_WEIGHTS.get(log_level, DEFAULT_LEVEL_WEIGHT)
 
-            # Get all other embeddings for comparison (for statistical methods)
-            all_embeddings_data = self.qdrant_service.get_all_embeddings()
-            if not all_embeddings_data or len(all_embeddings_data) < 2:
-                logger.warning("Not enough embeddings for real-time scoring")
+            score = self._score_vector(vector, method, log_level)
+            if score is None:
                 return None
-
-            all_vectors = np.array(
-                [emb["vector"] for emb in all_embeddings_data if emb.get("vector")]
-            )
-
-            statistical_anomaly = False
-            normalized_score = 0.0
-
-            if method == "IsolationForest":
-                # Train on all data including this point
-                isolation_forest = IsolationForest(contamination=0.1, random_state=42)
-                all_vectors_with_new = np.vstack([all_vectors, vector.reshape(1, -1)])
-                predictions = isolation_forest.fit_predict(all_vectors_with_new)
-                score = isolation_forest.score_samples(vector.reshape(1, -1))[0]
-                statistical_anomaly = bool(predictions[-1] == -1)
-                normalized_score = -score
-
-                # Calculate median score for level-based threshold
-                all_scores = -isolation_forest.score_samples(all_vectors)
-                median_score = float(np.median(all_scores))
-                level_adjusted_threshold = (
-                    median_score / level_weight if level_weight > 0 else float("inf")
-                )
-
-                is_anomaly = statistical_anomaly and (
-                    level_weight >= 0.8 or normalized_score > level_adjusted_threshold
-                )
-
-            elif method == "Z-score":
-                centroid = np.mean(all_vectors, axis=0)
-                distance = np.linalg.norm(vector - centroid)
-                mean_distance = np.mean(np.linalg.norm(all_vectors - centroid, axis=1))
-                std_distance = np.std(np.linalg.norm(all_vectors - centroid, axis=1))
-                if std_distance == 0:
-                    return None
-                z_score = abs((distance - mean_distance) / std_distance)
-                normalized_score = z_score
-                threshold = 3.0
-                statistical_anomaly = bool(z_score > threshold)
-
-                level_adjusted_threshold = (
-                    threshold / level_weight if level_weight > 0 else float("inf")
-                )
-                is_anomaly = statistical_anomaly and (
-                    level_weight >= 0.8 or z_score > level_adjusted_threshold
-                )
-
-            elif method == "IQR":
-                centroid = np.mean(all_vectors, axis=0)
-                distances = np.linalg.norm(all_vectors - centroid, axis=1)
-                distance = np.linalg.norm(vector - centroid)
-                q1 = np.percentile(distances, 25)
-                q3 = np.percentile(distances, 75)
-                iqr = q3 - q1
-                if iqr == 0:
-                    return None
-                lower_bound = q1 - 1.5 * iqr
-                upper_bound = q3 + 1.5 * iqr
-                statistical_anomaly = bool(distance < lower_bound or distance > upper_bound)
-                if distance < lower_bound:
-                    normalized_score = (lower_bound - distance) / iqr
-                elif distance > upper_bound:
-                    normalized_score = (distance - upper_bound) / iqr
-                else:
-                    normalized_score = 0.0
-
-                level_adjusted_score_threshold = (
-                    1.0 / level_weight if level_weight > 0 else float("inf")
-                )
-                is_anomaly = statistical_anomaly and (
-                    level_weight >= 0.8 or normalized_score > level_adjusted_score_threshold
-                )
-
-            else:
-                logger.error(f"Unknown detection method: {method}")
-                return None
+            normalized_score = score["anomaly_score"]
+            is_anomaly = score["is_anomaly"]
 
             # Store result
             existing = db.query(AnomalyResult).filter(AnomalyResult.log_entry_id == log_id).first()

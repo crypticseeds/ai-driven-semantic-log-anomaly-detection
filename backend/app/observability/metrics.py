@@ -25,6 +25,17 @@ logs_processed_total = Counter(
 anomalies_detected_total = Counter(
     "anomalies_detected_total",
     "Total anomalies detected",
+    ["method", "severity"],
+)
+
+inference_requests_total = Counter(
+    "inference_requests_total",
+    "Total standardized inference requests",
+)
+
+model_inference_latency_ms = Histogram(
+    "model_inference_latency_ms",
+    "Model inference latency in milliseconds",
     ["method"],
 )
 
