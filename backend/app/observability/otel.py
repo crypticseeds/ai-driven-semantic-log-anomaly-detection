@@ -18,17 +18,17 @@ settings = get_settings()
 # Langfuse's isolated provider filters these non-LLM instrumentation scopes.
 # OpenAI and LangChain are deliberately absent so their LLM spans remain.
 BLOCKED_INSTRUMENTATION_SCOPES = [
-    "asyncio",
-    "fastapi",
-    "grpc",
-    "httpx",
-    "kafka",
-    "kafka-python",
-    "logging",
-    "requests",
-    "sqlalchemy",
-    "urllib",
-    "urllib3",
+    "opentelemetry.instrumentation.asyncio",
+    "opentelemetry.instrumentation.fastapi",
+    "opentelemetry.instrumentation.grpc",
+    "opentelemetry.instrumentation.httpx",
+    "opentelemetry.instrumentation.kafka",
+    "opentelemetry.instrumentation.kafka-python",
+    "opentelemetry.instrumentation.logging",
+    "opentelemetry.instrumentation.requests",
+    "opentelemetry.instrumentation.sqlalchemy",
+    "opentelemetry.instrumentation.urllib",
+    "opentelemetry.instrumentation.urllib3",
 ]
 
 langfuse_client = None
@@ -103,6 +103,19 @@ def setup_langfuse():
 def get_langfuse_client():
     """Return the configured Langfuse singleton, if tracing is enabled."""
     return langfuse_client
+
+
+def get_openai_class():
+    """Load Langfuse's process-wide OpenAI patch only after setup succeeds."""
+    from openai import OpenAI
+
+    if setup_langfuse() is None:
+        return OpenAI
+    try:
+        from langfuse.openai import OpenAI as LangfuseOpenAI
+    except ImportError:
+        return OpenAI
+    return LangfuseOpenAI
 
 
 def instrument_fastapi(app):

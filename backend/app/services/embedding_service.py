@@ -7,14 +7,9 @@ import time
 from datetime import date, datetime
 from typing import Any
 
-from openai import OpenAI, RateLimitError
+from openai import RateLimitError
 
 from app.config import get_settings
-
-try:
-    from langfuse.openai import OpenAI as LangfuseOpenAI
-except ImportError:
-    LangfuseOpenAI = OpenAI
 from app.observability.metrics import (
     openai_budget_exceeded_total,
     openai_daily_spending_usd,
@@ -25,7 +20,9 @@ from app.observability.metrics import (
     openai_embeddings_total,
     openai_rate_limit_errors_total,
 )
+from app.observability.otel import get_openai_class
 
+LangfuseOpenAI = get_openai_class()
 logger = logging.getLogger(__name__)
 
 # OpenAI text-embedding-3-small pricing (per 1K tokens)
