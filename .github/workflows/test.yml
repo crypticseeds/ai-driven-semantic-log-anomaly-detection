@@ -37,80 +37,24 @@ jobs:
         run: |
           uv sync --dev
 
-      - name: Run Config Tests (test_config.py)
-        timeout-minutes: 2
+      - name: Run every discovered test file with a bounded timeout
+        timeout-minutes: 45
+        shell: bash
         run: |
-          echo "=== Running Configuration Tests ==="
-          uv run python -m pytest backend/tests/test_config.py -v --tb=short --durations=10
+          mapfile -t test_files < <(find backend/tests -type f -name 'test_*.py' -print | sort)
+          if (( ${#test_files[@]} == 0 )); then
+            echo "No backend test files discovered" >&2
+            exit 1
+          fi
+          for test_file in "${test_files[@]}"; do
+            echo "=== Running ${test_file} ==="
+            timeout 5m uv run python -m pytest "$test_file" -v --tb=short --durations=10
+          done
 
-      - name: Run PII Service Unit Tests (test_pii_service.py)
-        timeout-minutes: 3
+      - name: Run complete suite and generate coverage
+        timeout-minutes: 20
         run: |
-          echo "=== Running PII Service Unit Tests ==="
-          uv run python -m pytest backend/tests/unit/test_pii_service.py -v --tb=short --durations=10
-
-      - name: Run Qdrant Service Unit Tests (test_qdrant_service.py)
-        timeout-minutes: 3
-        run: |
-          echo "=== Running Qdrant Service Unit Tests ==="
-          uv run python -m pytest backend/tests/unit/test_qdrant_service.py -v --tb=short --durations=10
-
-      - name: Run Clustering Service Unit Tests (test_clustering_service.py)
-        timeout-minutes: 5
-        run: |
-          echo "=== Running Clustering Service Unit Tests ==="
-          uv run python -m pytest backend/tests/unit/test_clustering_service.py -v --tb=short --durations=10
-
-      - name: Run Anomaly Detection Service Unit Tests (test_anomaly_detection_service.py)
-        timeout-minutes: 3
-        run: |
-          echo "=== Running Anomaly Detection Service Unit Tests ==="
-          uv run python -m pytest backend/tests/unit/test_anomaly_detection_service.py -v --tb=short --durations=10
-
-      - name: Run LLM Reasoning Service Unit Tests (test_llm_reasoning_service.py)
-        timeout-minutes: 3
-        run: |
-          echo "=== Running LLM Reasoning Service Unit Tests ==="
-          uv run python -m pytest backend/tests/unit/test_llm_reasoning_service.py -v --tb=short --durations=10
-
-      - name: Run Agent Tools Unit Tests (test_agent_tools.py)
-        timeout-minutes: 3
-        run: |
-          echo "=== Running Agent Tools Unit Tests ==="
-          uv run python -m pytest backend/tests/unit/test_agent_tools.py -v --tb=short --durations=10
-
-      - name: Run Agent Executor Service Unit Tests (test_agent_executor_service.py)
-        timeout-minutes: 3
-        run: |
-          echo "=== Running Agent Executor Service Unit Tests ==="
-          uv run python -m pytest backend/tests/unit/test_agent_executor_service.py -v --tb=short --durations=10
-
-      # TODO: Fix Kafka Service Unit Tests - see Linear issue
-      # - name: Run Unit Tests (test_kafka_service.py)
-      #   timeout-minutes: 3
-      #   run: |
-      #     echo "=== Running Kafka Service Unit Tests ==="
-      #     uv run python -m pytest backend/tests/unit/test_kafka_service.py -v --tb=short --durations=10
-
-      - name: Run Integration Tests (test_ingestion_flow.py)
-        timeout-minutes: 5
-        run: |
-          echo "=== Running Ingestion Flow Integration Tests ==="
-          uv run python -m pytest backend/tests/integration/test_ingestion_flow.py -v --tb=short --durations=10
-
-      - name: Run Agent Endpoints Integration Tests (test_agent_endpoints.py)
-        timeout-minutes: 3
-        run: |
-          echo "=== Running Agent Endpoints Integration Tests ==="
-          uv run python -m pytest backend/tests/integration/test_agent_endpoints.py -v --tb=short --durations=10
-
-      - name: Generate Coverage Report (All Tests)
-        timeout-minutes: 10
-        continue-on-error: true
-        run: |
-          echo "=== Generating Coverage Report for All Tests ==="
-          # Exclude Kafka tests until they are fixed - see Linear issue
-          uv run python -m pytest backend/tests --ignore=backend/tests/unit/test_kafka_service.py --cov=backend/app --cov-report=xml --cov-report=html --tb=short --durations=10 -q
+          uv run python -m pytest backend/tests --cov=backend/app --cov-report=xml --cov-report=html --tb=short --durations=10 -q
 
       - name: Upload coverage reports
         uses: codecov/codecov-action@v7.1.1
