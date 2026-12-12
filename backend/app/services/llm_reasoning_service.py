@@ -4,15 +4,12 @@ import json
 import logging
 from typing import Any
 
-from openai import OpenAI, RateLimitError
+from openai import RateLimitError
 
 from app.config import get_settings
+from app.observability.otel import get_openai_class
 
-try:
-    from langfuse.openai import OpenAI as LangfuseOpenAI
-except ImportError:
-    LangfuseOpenAI = OpenAI
-
+LangfuseOpenAI = get_openai_class()
 logger = logging.getLogger(__name__)
 
 
