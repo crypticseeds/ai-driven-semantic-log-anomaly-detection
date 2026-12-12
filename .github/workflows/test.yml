@@ -46,10 +46,17 @@ jobs:
             echo "No backend test files discovered" >&2
             exit 1
           fi
+          failed=0
           for test_file in "${test_files[@]}"; do
             echo "=== Running ${test_file} ==="
-            timeout 5m uv run python -m pytest "$test_file" -v --tb=short --durations=10
+            if ! timeout 5m uv run python -m pytest "$test_file" -v --tb=short --durations=10; then
+              echo "=== Failed or timed out: ${test_file} ===" >&2
+              failed=1
+            fi
           done
+          if (( failed != 0 )); then
+            exit 1
+          fi
 
       - name: Run complete suite and generate coverage
         timeout-minutes: 20

@@ -5,11 +5,19 @@ on:
     branches: [main, develop]
     paths:
       - "infra/docker/**"
+      - "backend/app/**"
+      - "dashboard/nextjs-app/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/container-scan.yml"
   pull_request:
     branches: [main, develop]
     paths:
       - "infra/docker/**"
+      - "backend/app/**"
+      - "dashboard/nextjs-app/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/container-scan.yml"
   schedule:
     # Run weekly on Monday at 00:00 UTC
@@ -60,6 +68,7 @@ jobs:
           context: ${{ matrix.dockerfile.context }}
           file: ${{ matrix.dockerfile.path }}
           push: false
+          load: true
           tags: ${{ matrix.dockerfile.name }}:local
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -72,6 +81,7 @@ jobs:
           format: "sarif"
           output: "trivy-results-${{ matrix.dockerfile.name }}.sarif"
           severity: "CRITICAL,HIGH"
+          limit-severities-for-sarif: true
           exit-code: "1"
           scanners: "vuln,config,secret"
 
@@ -101,6 +111,7 @@ jobs:
           format: "sarif"
           output: "trivy-fs-results.sarif"
           severity: "CRITICAL,HIGH"
+          limit-severities-for-sarif: true
           exit-code: "1"
           scanners: "vuln,config,secret"
 
