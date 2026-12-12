@@ -10,6 +10,11 @@ from typing import Any
 from openai import OpenAI, RateLimitError
 
 from app.config import get_settings
+
+try:
+    from langfuse.openai import OpenAI as LangfuseOpenAI
+except ImportError:
+    LangfuseOpenAI = OpenAI
 from app.observability.metrics import (
     openai_budget_exceeded_total,
     openai_daily_spending_usd,
@@ -62,7 +67,8 @@ class EmbeddingService:
             logger.warning("OpenAI API key not configured. Embeddings will not work.")
             self.client = None
         else:
-            self.client = OpenAI(api_key=settings.openai_api_key)
+            # Langfuse wraps the same OpenAI API and activates when setup completes.
+            self.client = LangfuseOpenAI(api_key=settings.openai_api_key)
         self.model = "text-embedding-3-small"
         self.vector_size = 1536
 

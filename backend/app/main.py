@@ -19,6 +19,7 @@ from app.observability.metrics import http_requests_total
 from app.observability.otel import (
     instrument_fastapi,
     instrument_sqlalchemy,
+    setup_langfuse,
     setup_opentelemetry,
 )
 from app.services.ingestion_service import ingestion_service
@@ -83,6 +84,7 @@ async def lifespan(_app: FastAPI):
     """Application lifespan events."""
     # Startup
     setup_opentelemetry()
+    setup_langfuse()
     instrument_sqlalchemy(engine)
 
     # Create database tables
