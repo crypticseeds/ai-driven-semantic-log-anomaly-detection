@@ -43,7 +43,7 @@ class TestAgentExecutorService:
         assert service.is_available() is True
         assert mock_create_agent.call_args.kwargs["debug"] is debug
 
-    @patch("app.config.get_settings")
+    @patch("app.services.agent_executor_service.get_settings")
     def test_agent_executor_no_api_key(self, mock_settings):
         """Test agent executor service when API key is not configured."""
         mock_settings.return_value.openai_api_key = None

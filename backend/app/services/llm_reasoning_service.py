@@ -9,6 +9,11 @@ from openai import OpenAI, RateLimitError
 
 from app.config import get_settings
 
+try:
+    from langfuse.openai import OpenAI as LangfuseOpenAI
+except ImportError:
+    LangfuseOpenAI = OpenAI
+
 logger = logging.getLogger(__name__)
 
 
@@ -35,7 +40,7 @@ class LLMReasoningService:
             logger.warning("OpenAI API key not configured. LLM reasoning will not work.")
             self.client = None
         else:
-            self.client = OpenAI(api_key=settings.openai_api_key)
+            self.client = LangfuseOpenAI(api_key=settings.openai_api_key)
         self.model = "gpt-4o-mini"  # Cost-effective model for reasoning
 
     def analyze_anomaly(

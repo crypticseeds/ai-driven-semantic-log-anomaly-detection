@@ -8,6 +8,7 @@ from langchain_core.messages import HumanMessage
 from langchain_openai import ChatOpenAI
 
 from app.config import get_settings
+from app.observability.otel import get_langfuse_client
 from app.services.agent_tools import get_agent_tools
 
 logger = logging.getLogger(__name__)
@@ -104,7 +105,15 @@ Be thorough, technical, and actionable in your analysis."""
 
             # Execute agent using new LangChain 1.x API
             # The new API expects messages in the input
-            result = self.executor.invoke({"messages": [HumanMessage(content=input_text)]})
+            invoke_config = {}
+            if get_langfuse_client() is not None:
+                from langfuse.langchain import CallbackHandler
+
+                invoke_config["callbacks"] = [CallbackHandler()]
+            result = self.executor.invoke(
+                {"messages": [HumanMessage(content=input_text)]},
+                config=invoke_config,
+            )
 
             # Extract response from the new format
             # In LangChain 1.x, the response is in messages format
