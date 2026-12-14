@@ -1,5 +1,6 @@
 """Agent-specific API endpoints for LLM reasoning."""
 
+import json
 import logging
 from typing import Annotated
 from uuid import UUID
@@ -7,6 +8,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
+from starlette.concurrency import iterate_in_threadpool
 
 from app.db.postgres import AnomalyResult, LogEntry
 from app.db.session import get_db
@@ -19,6 +22,7 @@ from app.services.agent_tools import (
     search_logs,
     summarize_range,
 )
+from app.services.llm_reasoning_service import llm_reasoning_service
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +82,10 @@ async def agent_analyze_anomaly_stream(
     log_level: Annotated[str | None, Query(description="Log level (INFO, ERROR, etc.)")] = None,
     log_service: Annotated[str | None, Query(description="Service name")] = None,
     include_root_cause: Annotated[
-        bool, Query(description="Include structured root cause analysis")
+        bool,
+        Query(
+            description="Retained for compatibility; token streams always include root-cause analysis"
+        ),
     ] = True,
 ) -> StreamingResponse:
     """Stream analysis results for an anomalous log entry.
@@ -90,33 +97,56 @@ async def agent_analyze_anomaly_stream(
         log_message: The log message to analyze
         log_level: Optional log level
         log_service: Optional service name
-        include_root_cause: Whether to include structured root cause analysis
+        include_root_cause: Compatibility flag; streaming analysis always covers root causes
 
     Returns:
         Streaming response with analysis results
     """
-    try:
-        # For now, return the result as JSON (streaming can be enhanced later with OpenAI streaming)
-        result = analyze_anomaly_tool.invoke(
-            {
-                "log_message": log_message,
-                "log_level": log_level,
-                "log_service": log_service,
-                "include_root_cause": include_root_cause,
-            }
-        )
+    _ = include_root_cause
+    tokens = None
+    tokens_closed = False
 
-        import json
+    def close_tokens():
+        nonlocal tokens_closed
+        if tokens_closed:
+            return
+        tokens_closed = True
+        close = getattr(tokens, "close", None)
+        if close:
+            close()
+
+    try:
 
         async def generate():
-            yield f"data: {json.dumps(result)}\n\n"
+            def sse(event, data):
+                return f"event: {event}\ndata: {json.dumps(data)}\n\n"
+
+            nonlocal tokens
+            try:
+                yield sse("status", {"message": "Analyzing log..."})
+                tokens = llm_reasoning_service.stream_analyze_anomaly(
+                    log_message=log_message,
+                    log_level=log_level,
+                    log_service=log_service,
+                )
+                async for token in iterate_in_threadpool(tokens):
+                    yield sse("token", {"content": token})
+                yield sse("done", {})
+            except Exception as e:
+                logger.error(f"Error in agent analyze anomaly stream: {e}", exc_info=True)
+                yield sse("error", {"message": "Analysis stream failed. Please try again."})
+            finally:
+                close_tokens()
 
         http_requests_total.labels(
             method="POST", endpoint="/api/v1/agent/analyze-anomaly/stream", status=200
         ).inc()
 
         return StreamingResponse(
-            generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+            generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache"},
+            background=BackgroundTask(close_tokens),
         )
 
     except Exception as e:

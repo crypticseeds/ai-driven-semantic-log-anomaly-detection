@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ErrorBoundary } from "@/components/ui/error-boundary";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -15,25 +15,74 @@ export default function AgentPage() {
     const [analysis, setAnalysis] = useState<any>(null);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
+    const [progress, setProgress] = useState<string | null>(null);
+    const [tokenCount, setTokenCount] = useState(0);
+    const activeRequest = useRef<AbortController | null>(null);
+
+    useEffect(() => () => activeRequest.current?.abort(), []);
 
     const handleAnalyze = async () => {
         if (!logId.trim()) return;
 
+        activeRequest.current?.abort();
+        const controller = new AbortController();
+        activeRequest.current = controller;
+        setLoading(true);
+        setError(null);
+        setAnalysis(null);
+        setTokenCount(0);
+        setProgress("Loading log...");
+
+        let streamError: string | null = null;
+
         try {
-            setLoading(true);
-            setError(null);
-            setAnalysis(null);
-            const result = await api.analyzeAnomaly(logId.trim());
-            setAnalysis(result);
+            const log = await api.getLog(logId.trim());
+            if (controller.signal.aborted) return;
+
+            setProgress("Analyzing log...");
+            await api.streamAnomalyAnalysis(log, (event) => {
+                if (controller.signal.aborted) return;
+
+                if (event.type === "status") {
+                    setProgress(event.message);
+                } else if (event.type === "token") {
+                    setAnalysis((current: any) => ({
+                        ...(current || {}),
+                        explanation: `${current?.explanation || ""}${event.content}`
+                    }));
+                    setTokenCount(count => count + 1);
+                    setProgress("Streaming analysis...");
+                } else if (event.type === "done") {
+                    setProgress("Analysis complete");
+                } else if (event.type === "error") {
+                    // Keep the partial analysis; the server message is reported by the rejection below.
+                    streamError = event.message;
+                }
+            }, controller.signal);
         } catch (err) {
-            const message = err instanceof APIError
-                ? `Analysis failed: ${err.statusText}`
-                : "Analysis failed. Please check your connection.";
+            if (controller.signal.aborted || activeRequest.current !== controller) return;
+
+            const message = streamError
+                ? `Analysis failed: ${streamError}`
+                : err instanceof APIError
+                    ? `Analysis failed: ${err.statusText}`
+                    : "Analysis failed. Please check your connection.";
             setError(message);
+            setProgress(null);
             console.error("Error analyzing anomaly:", err);
         } finally {
-            setLoading(false);
+            if (activeRequest.current === controller) {
+                activeRequest.current = null;
+                setLoading(false);
+            }
         }
+    };
+
+    const handleCancel = () => {
+        activeRequest.current?.abort();
+        activeRequest.current = null;
+        setLoading(false);
+        setProgress("Analysis cancelled");
     };
 
     return (
@@ -84,14 +133,45 @@ export default function AgentPage() {
                                     </>
                                 )}
                             </Button>
+                            {loading && (
+                                <Button variant="outline" onClick={handleCancel}>
+                                    Cancel analysis
+                                </Button>
+                            )}
                         </div>
                     </CardContent>
                 </Card>
 
+                {progress && (
+                    <Card>
+                        <CardContent className="pt-6">
+                            <div role="status" aria-live="polite" className="flex items-center gap-2 text-sm">
+                                {loading && <Loader2 className="h-4 w-4 animate-spin" />}
+                                <span>{progress}</span>
+                                {loading && tokenCount > 0 && (
+                                    <span className="text-muted-foreground">
+                                        {tokenCount} token updates received
+                                    </span>
+                                )}
+                            </div>
+                            {loading && (
+                                <div
+                                    role="progressbar"
+                                    aria-label="Agent analysis progress"
+                                    aria-valuetext={progress}
+                                    className="mt-3 h-1 overflow-hidden rounded-full bg-muted"
+                                >
+                                    <div className="h-full w-1/3 animate-pulse rounded-full bg-primary" />
+                                </div>
+                            )}
+                        </CardContent>
+                    </Card>
+                )}
+
                 {error && (
                     <Card className="border-destructive/50 bg-destructive/5">
                         <CardContent className="pt-6">
-                            <div className="flex items-center gap-2 text-destructive">
+                            <div role="alert" className="flex items-center gap-2 text-destructive">
                                 <AlertCircle className="h-4 w-4" />
                                 <span className="text-sm">{error}</span>
                             </div>
@@ -118,6 +198,15 @@ export default function AgentPage() {
                             </div>
                         </CardHeader>
                         <CardContent className="space-y-4">
+                            {analysis.explanation && (
+                                <div>
+                                    <h4 className="font-semibold mb-2">Analysis</h4>
+                                    <p className="text-sm text-muted-foreground whitespace-pre-wrap">
+                                        {analysis.explanation}
+                                    </p>
+                                </div>
+                            )}
+
                             {analysis.root_cause && (
                                 <div>
                                     <h4 className="font-semibold mb-2">Root Cause</h4>
@@ -167,7 +256,7 @@ export default function AgentPage() {
                     </Card>
                 )}
 
-                {!analysis && !loading && !error && (
+                {!analysis && !loading && !error && !progress && (
                     <Card>
                         <CardContent className="pt-6">
                             <div className="text-center text-muted-foreground py-12">

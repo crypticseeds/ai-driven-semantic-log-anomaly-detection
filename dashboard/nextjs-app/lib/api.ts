@@ -377,6 +377,40 @@ export interface LogEntry {
     pii_entities_detected?: Record<string, number>;
 }
 
+export type AgentAnalysisStreamEvent =
+    | { type: 'status'; message: string }
+    | { type: 'token'; content: string }
+    | { type: 'done' }
+    | { type: 'error'; message: string };
+
+function parseAgentAnalysisStreamEvent(frame: string): AgentAnalysisStreamEvent {
+    let eventName = '';
+    const dataLines: string[] = [];
+
+    for (const line of frame.split(/\r?\n/)) {
+        if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+        } else if (line.startsWith('data:')) {
+            dataLines.push(line.slice(5).trimStart());
+        }
+    }
+
+    const data = JSON.parse(dataLines.join('\n'));
+    if (eventName === 'status' && typeof data.message === 'string') {
+        return { type: 'status', message: data.message };
+    }
+    if (eventName === 'token' && typeof data.content === 'string') {
+        return { type: 'token', content: data.content };
+    }
+    if (eventName === 'done') {
+        return { type: 'done' };
+    }
+    if (eventName === 'error' && typeof data.message === 'string') {
+        return { type: 'error', message: data.message };
+    }
+    throw new Error('Invalid agent analysis stream event');
+}
+
 export interface LogSearchParams {
     query?: string;
     level?: string;
@@ -936,6 +970,78 @@ export const api = {
         return fetchAPI<any>(`/agent/analyze-anomaly/${logId}`, {
             method: 'POST',
         });
+    },
+
+    async streamAnomalyAnalysis(
+        log: LogEntry,
+        onEvent: (event: AgentAnalysisStreamEvent) => void,
+        signal?: AbortSignal
+    ): Promise<void> {
+        ensureConfigValidated();
+        const query = new URLSearchParams({
+            log_message: log.message,
+            log_level: log.level,
+            log_service: log.service
+        });
+        const response = await fetch(
+            `${API_BASE_URL}/api/${API_VERSION}/agent/analyze-anomaly/stream?${query}`,
+            {
+                method: 'POST',
+                signal,
+                headers: {
+                    Accept: 'text/event-stream',
+                    'X-Requested-With': 'XMLHttpRequest'
+                }
+            }
+        );
+
+        if (!response.ok) {
+            const data = await response.json().catch(() => ({}));
+            throw new APIError(response.status, response.statusText, data);
+        }
+        if (!response.body) {
+            throw new Error('Agent analysis stream has no response body');
+        }
+
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let terminalEventSeen = false;
+
+        const dispatchFrame = (frame: string) => {
+            if (!frame.trim()) return;
+            const event = parseAgentAnalysisStreamEvent(frame);
+            onEvent(event);
+            if (event.type === 'done' || event.type === 'error') {
+                terminalEventSeen = true;
+            }
+            if (event.type === 'error') {
+                throw new Error(event.message);
+            }
+        };
+
+        try {
+            while (true) {
+                const { done, value } = await reader.read();
+                if (done) break;
+
+                buffer += decoder.decode(value, { stream: true });
+                const frames = buffer.split(/\r?\n\r?\n/);
+                buffer = frames.pop() || '';
+                frames.forEach(dispatchFrame);
+            }
+
+            buffer += decoder.decode();
+            dispatchFrame(buffer);
+            if (!terminalEventSeen) {
+                throw new Error('Agent analysis stream ended before completion');
+            }
+        } catch (error) {
+            await reader.cancel().catch(() => undefined);
+            throw error;
+        } finally {
+            reader.releaseLock();
+        }
     },
 
     // Volume Data

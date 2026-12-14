@@ -1,15 +1,27 @@
 """Integration tests for agent API endpoints."""
 
+import asyncio
+import json
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 
+from app.api.v1.agent import agent_analyze_anomaly_stream
 from app.db.session import get_db
 from app.main import app
 
 client = TestClient(app)
+
+
+def parse_sse(body):
+    """Parse the endpoint's named JSON events into comparable tuples."""
+    events = []
+    for frame in body.strip().split("\n\n"):
+        lines = dict(line.split(": ", 1) for line in frame.splitlines())
+        events.append((lines["event"], json.loads(lines["data"])))
+    return events
 
 
 class TestAgentEndpoints:
@@ -209,27 +221,106 @@ class TestAgentEndpoints:
         finally:
             app.dependency_overrides.pop(get_db, None)
 
-    @patch("app.api.v1.agent.analyze_anomaly_tool")
-    def test_analyze_anomaly_stream_endpoint(self, mock_tool):
-        """Test POST /api/v1/agent/analyze-anomaly/stream endpoint."""
-        mock_tool.invoke.return_value = {
-            "explanation": "Test explanation",
-            "root_causes": [],
-            "remediation_steps": [],
-            "severity": "MEDIUM",
-            "severity_reason": "Test",
-        }
+    @patch("app.api.v1.agent.llm_reasoning_service.stream_analyze_anomaly")
+    def test_analyze_anomaly_stream_endpoint(self, mock_stream):
+        """Stream each service token as an ordered SSE event."""
+        mock_stream.return_value = iter(["Test", " explanation"])
 
         response = client.post(
             "/api/v1/agent/analyze-anomaly/stream",
-            params={
-                "log_message": "Error: Test error",
-                "include_root_cause": True,  # FastAPI Query handles bool conversion
-            },
+            params={"log_message": "Error: Test error", "log_level": "ERROR"},
         )
 
         assert response.status_code == 200
         assert response.headers["content-type"] == "text/event-stream; charset=utf-8"
+        assert response.headers["cache-control"] == "no-cache"
+        assert parse_sse(response.text) == [
+            ("status", {"message": "Analyzing log..."}),
+            ("token", {"content": "Test"}),
+            ("token", {"content": " explanation"}),
+            ("done", {}),
+        ]
+        mock_stream.assert_called_once_with(
+            log_message="Error: Test error",
+            log_level="ERROR",
+            log_service=None,
+        )
+
+    def test_analyze_anomaly_stream_preserves_include_root_cause_parameter(self):
+        """The incremental response must not remove the existing public query field."""
+        parameters = app.openapi()["paths"]["/api/v1/agent/analyze-anomaly/stream"]["post"][
+            "parameters"
+        ]
+        assert "include_root_cause" in {parameter["name"] for parameter in parameters}
+
+    @patch("app.api.v1.agent.llm_reasoning_service.stream_analyze_anomaly")
+    def test_analyze_anomaly_stream_reports_midstream_errors(self, mock_stream):
+        """Preserve emitted tokens and report an upstream failure over SSE."""
+
+        def failing_stream(**_kwargs):
+            yield "Partial analysis"
+            raise RuntimeError("upstream disconnected")
+
+        mock_stream.side_effect = failing_stream
+
+        response = client.post(
+            "/api/v1/agent/analyze-anomaly/stream",
+            params={"log_message": "Error: Test error"},
+        )
+
+        assert response.status_code == 200
+        assert parse_sse(response.text) == [
+            ("status", {"message": "Analyzing log..."}),
+            ("token", {"content": "Partial analysis"}),
+            ("error", {"message": "Analysis stream failed. Please try again."}),
+        ]
+
+    @patch("app.api.v1.agent.llm_reasoning_service.stream_analyze_anomaly")
+    def test_analyze_anomaly_stream_closes_upstream_when_client_stops_reading(self, mock_stream):
+        """A client disconnect mid-stream must close the upstream iterator."""
+        closed = []
+
+        def endless_stream(**_kwargs):
+            try:
+                while True:
+                    yield "token"
+            finally:
+                closed.append(True)
+
+        mock_stream.side_effect = endless_stream
+
+        async def disconnect_after_two_frames():
+            sent = []
+
+            async def send(message):
+                sent.append(message)
+
+            async def receive():
+                body_frames = [
+                    message for message in sent if message["type"] == "http.response.body"
+                ]
+                while len(body_frames) < 2:
+                    await asyncio.sleep(0.001)
+                    body_frames = [
+                        message for message in sent if message["type"] == "http.response.body"
+                    ]
+                return {"type": "http.disconnect"}
+
+            response = await agent_analyze_anomaly_stream(log_message="Error: Test error")
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/agent/analyze-anomaly/stream",
+                "headers": [],
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+            }
+            await response(scope, receive, send)
+            await asyncio.sleep(0)
+            return list(closed)
+
+        closed_during_call = asyncio.run(disconnect_after_two_frames())
+
+        assert closed_during_call == [True]
 
     def test_list_agent_tools_endpoint(self):
         """Test GET /api/v1/agent/tools endpoint."""

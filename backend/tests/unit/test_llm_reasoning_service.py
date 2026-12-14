@@ -2,10 +2,33 @@
 
 import json
 import os
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from app.config import get_settings
 from app.services.llm_reasoning_service import LLMReasoningService
+
+
+class ControlledCompletionStream:
+    """Controllable stand-in for OpenAI's streaming response iterator."""
+
+    def __init__(self, contents):
+        self._chunks = iter(
+            SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content=content))])
+            for content in contents
+        )
+        self.read_count = 0
+        self.closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        self.read_count += 1
+        return next(self._chunks)
+
+    def close(self):
+        self.closed = True
 
 
 class TestLLMReasoningService:
@@ -63,6 +86,72 @@ class TestLLMReasoningService:
             service = LLMReasoningService()
             result = service.analyze_anomaly("test message")
             assert result is None
+
+    @patch("app.services.llm_reasoning_service.OpenAI")
+    def test_stream_analyze_anomaly_yields_tokens_before_upstream_finishes(self, mock_openai_class):
+        """Stream deltas immediately instead of collecting a completed response."""
+        mock_client = MagicMock()
+        upstream = ControlledCompletionStream(["First", None, "", " second"])
+        mock_client.chat.completions.create.return_value = upstream
+        mock_openai_class.return_value = mock_client
+
+        get_settings.cache_clear()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}):
+            service = LLMReasoningService()
+            tokens = service.stream_analyze_anomaly(
+                log_message="Error: Database connection failed",
+                log_level="ERROR",
+                log_service="database",
+            )
+
+            assert next(tokens) == "First"
+            assert upstream.read_count == 1
+            assert next(tokens) == " second"
+            assert upstream.read_count == 4
+            assert list(tokens) == []
+            assert upstream.closed is True
+
+        request = mock_client.chat.completions.create.call_args.kwargs
+        assert request["stream"] is True
+
+    @patch("app.services.llm_reasoning_service.OpenAI")
+    def test_stream_analyze_anomaly_closes_upstream_on_early_close(self, mock_openai_class):
+        """Closing a disconnected response also closes the OpenAI stream."""
+        mock_client = MagicMock()
+        upstream = ControlledCompletionStream(["First", " second"])
+        mock_client.chat.completions.create.return_value = upstream
+        mock_openai_class.return_value = mock_client
+
+        get_settings.cache_clear()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}):
+            service = LLMReasoningService()
+            tokens = service.stream_analyze_anomaly("Error: Database connection failed")
+            assert next(tokens) == "First"
+            tokens.close()
+
+        assert upstream.closed is True
+
+    @patch("app.services.llm_reasoning_service.OpenAI")
+    def test_stream_analyze_anomaly_skips_chunks_without_choices(self, mock_openai_class):
+        """Usage-only and other choice-less chunks are not emitted as tokens."""
+        mock_client = MagicMock()
+        upstream = ControlledCompletionStream(["ok"])
+        upstream._chunks = iter(
+            [
+                SimpleNamespace(choices=[]),
+                SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="ok"))]),
+            ]
+        )
+        mock_client.chat.completions.create.return_value = upstream
+        mock_openai_class.return_value = mock_client
+
+        get_settings.cache_clear()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}):
+            service = LLMReasoningService()
+            tokens = service.stream_analyze_anomaly("Error: Database connection failed")
+            assert list(tokens) == ["ok"]
+
+        assert upstream.closed is True
 
     @patch("app.services.llm_reasoning_service.OpenAI")
     def test_analyze_anomaly_with_context(self, mock_openai_class):
