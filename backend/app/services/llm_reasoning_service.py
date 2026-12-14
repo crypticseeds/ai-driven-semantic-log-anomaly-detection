@@ -2,6 +2,7 @@
 
 import json
 import logging
+from collections.abc import Iterator
 from typing import Any
 
 from openai import OpenAI, RateLimitError
@@ -107,6 +108,64 @@ Be specific, technical, and actionable. Focus on identifying the underlying caus
         except Exception as e:
             logger.error(f"Error generating LLM reasoning: {e}", exc_info=True)
             return None
+
+    def stream_analyze_anomaly(
+        self,
+        log_message: str,
+        log_level: str | None = None,
+        log_service: str | None = None,
+        context_logs: list[dict[str, Any]] | None = None,
+    ) -> Iterator[str]:
+        """Yield analysis tokens as OpenAI produces them."""
+        if not self.client:
+            raise RuntimeError("OpenAI client not initialized")
+
+        context_text = ""
+        if context_logs:
+            context_text = "\n\nSimilar normal logs for context:\n"
+            for i, log in enumerate(context_logs[:5], 1):
+                context_text += f"{i}. [{log.get('level', 'N/A')}] {log.get('message', '')}\n"
+
+        prompt = f"""You are a log analysis expert. Analyze the following log entry and provide a comprehensive root cause analysis.
+
+Log Entry:
+- Level: {log_level or "N/A"}
+- Service: {log_service or "N/A"}
+- Message: {log_message}
+{context_text}
+
+Provide a detailed analysis that includes:
+1. **Anomaly Explanation**: What makes this log entry unusual compared to normal patterns (2-3 sentences)
+2. **Root Cause Hypotheses**: List 2-3 most likely root causes with brief explanations
+3. **Impact Assessment**: Potential impact on system/service operations
+4. **Remediation Steps**: Specific actionable steps to investigate and resolve the issue
+
+Be specific, technical, and actionable. Focus on identifying the underlying cause rather than just describing symptoms."""
+
+        stream = self.client.chat.completions.create(
+            model=self.model,
+            messages=[
+                {
+                    "role": "system",
+                    "content": "You are an expert log analyst specializing in identifying anomalies and unusual patterns in system logs.",
+                },
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=500,
+            temperature=0.3,
+            stream=True,
+        )
+        try:
+            for chunk in stream:
+                if not chunk.choices:
+                    continue
+                content = chunk.choices[0].delta.content
+                if content:
+                    yield content
+        finally:
+            close = getattr(stream, "close", None)
+            if close:
+                close()
 
     def analyze_anomalies_batch(
         self,

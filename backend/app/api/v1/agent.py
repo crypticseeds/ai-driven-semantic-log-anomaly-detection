@@ -1,5 +1,6 @@
 """Agent-specific API endpoints for LLM reasoning."""
 
+import json
 import logging
 from typing import Annotated
 from uuid import UUID
@@ -19,6 +20,7 @@ from app.services.agent_tools import (
     search_logs,
     summarize_range,
 )
+from app.services.llm_reasoning_service import llm_reasoning_service
 
 logger = logging.getLogger(__name__)
 
@@ -78,7 +80,10 @@ async def agent_analyze_anomaly_stream(
     log_level: Annotated[str | None, Query(description="Log level (INFO, ERROR, etc.)")] = None,
     log_service: Annotated[str | None, Query(description="Service name")] = None,
     include_root_cause: Annotated[
-        bool, Query(description="Include structured root cause analysis")
+        bool,
+        Query(
+            description="Retained for compatibility; token streams always include root-cause analysis"
+        ),
     ] = True,
 ) -> StreamingResponse:
     """Stream analysis results for an anomalous log entry.
@@ -90,26 +95,36 @@ async def agent_analyze_anomaly_stream(
         log_message: The log message to analyze
         log_level: Optional log level
         log_service: Optional service name
-        include_root_cause: Whether to include structured root cause analysis
+        include_root_cause: Compatibility flag; streaming analysis always covers root causes
 
     Returns:
         Streaming response with analysis results
     """
+    _ = include_root_cause
     try:
-        # For now, return the result as JSON (streaming can be enhanced later with OpenAI streaming)
-        result = analyze_anomaly_tool.invoke(
-            {
-                "log_message": log_message,
-                "log_level": log_level,
-                "log_service": log_service,
-                "include_root_cause": include_root_cause,
-            }
-        )
 
-        import json
+        def generate():
+            def sse(event, data):
+                return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
-        async def generate():
-            yield f"data: {json.dumps(result)}\n\n"
+            tokens = None
+            try:
+                yield sse("status", {"message": "Analyzing log..."})
+                tokens = llm_reasoning_service.stream_analyze_anomaly(
+                    log_message=log_message,
+                    log_level=log_level,
+                    log_service=log_service,
+                )
+                for token in tokens:
+                    yield sse("token", {"content": token})
+                yield sse("done", {})
+            except Exception as e:
+                logger.error(f"Error in agent analyze anomaly stream: {e}", exc_info=True)
+                yield sse("error", {"message": "Analysis stream failed. Please try again."})
+            finally:
+                close = getattr(tokens, "close", None)
+                if close:
+                    close()
 
         http_requests_total.labels(
             method="POST", endpoint="/api/v1/agent/analyze-anomaly/stream", status=200

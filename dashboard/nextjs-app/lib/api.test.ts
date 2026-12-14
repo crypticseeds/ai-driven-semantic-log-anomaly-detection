@@ -258,3 +258,195 @@ describe('API Response Transformation', () => {
         await expect(api.searchLogs({ limit: 100 })).rejects.toThrow(/API Error: 500/);
     });
 });
+
+describe('Agent analysis streaming', () => {
+    const log = {
+        id: 'log-1',
+        timestamp: '2026-12-12T10:00:00Z',
+        level: 'ERROR' as const,
+        service: 'database',
+        message: 'Database connection failed'
+    };
+    const encoder = new TextEncoder();
+
+    it('dispatches real chunks before completion and parses split/coalesced frames', async () => {
+        let streamController!: ReadableStreamDefaultController<Uint8Array>;
+        const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+                streamController = controller;
+            }
+        });
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'text/event-stream' }),
+            body
+        });
+
+        const { api } = await import('./api');
+        const events: Array<Record<string, string>> = [];
+        const completion = api.streamAnomalyAnalysis(log, event => {
+            events.push(event);
+        });
+
+        streamController.enqueue(encoder.encode(
+            'event: status\ndata: {"message":"Analyzing log..."}\n\n' +
+            'event: token\ndata: {"content":"Hel'
+        ));
+        await vi.waitFor(() => {
+            expect(events).toEqual([{ type: 'status', message: 'Analyzing log...' }]);
+        });
+
+        streamController.enqueue(encoder.encode(
+            'lo"}\n\n' +
+            'event: token\r\ndata: {"content":" world"}\r\n\r\n'
+        ));
+        await vi.waitFor(() => {
+            expect(events).toEqual([
+                { type: 'status', message: 'Analyzing log...' },
+                { type: 'token', content: 'Hello' },
+                { type: 'token', content: ' world' }
+            ]);
+        });
+
+        streamController.enqueue(encoder.encode('event: done\ndata: {}\n\n'));
+        streamController.close();
+        await completion;
+        expect(events).toEqual([
+            { type: 'status', message: 'Analyzing log...' },
+            { type: 'token', content: 'Hello' },
+            { type: 'token', content: ' world' },
+            { type: 'done' }
+        ]);
+
+        const [url, options] = vi.mocked(global.fetch).mock.calls[0];
+        const requestUrl = new URL(String(url));
+        expect(requestUrl.pathname).toBe('/api/v1/agent/analyze-anomaly/stream');
+        expect(requestUrl.searchParams.get('log_message')).toBe(log.message);
+        expect(requestUrl.searchParams.get('log_level')).toBe(log.level);
+        expect(requestUrl.searchParams.get('log_service')).toBe(log.service);
+        expect(options?.method).toBe('POST');
+    });
+
+    it('rejects non-success responses without reading a stream', async () => {
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: false,
+            status: 503,
+            statusText: 'Service Unavailable',
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ detail: 'LLM unavailable' })
+        });
+
+        const { api } = await import('./api');
+        await expect(api.streamAnomalyAnalysis(log, vi.fn())).rejects.toMatchObject({
+            name: 'APIError',
+            status: 503
+        });
+    });
+
+    it('rejects server error events after delivering the error', async () => {
+        const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(encoder.encode(
+                    'event: error\ndata: {"message":"Analysis stream failed. Please try again."}\n\n'
+                ));
+                controller.close();
+            }
+        });
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'text/event-stream' }),
+            body
+        });
+
+        const { api } = await import('./api');
+        const onEvent = vi.fn();
+        await expect(api.streamAnomalyAnalysis(log, onEvent)).rejects.toThrow(
+            'Analysis stream failed. Please try again.'
+        );
+        expect(onEvent).toHaveBeenCalledWith({
+            type: 'error',
+            message: 'Analysis stream failed. Please try again.'
+        });
+    });
+
+    it('reassembles multi-byte characters split across chunk boundaries', async () => {
+        const frame = encoder.encode('event: token\ndata: {"content":"🙂 ok"}\n\n');
+        const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(frame.slice(0, 32));
+                controller.enqueue(frame.slice(32));
+                controller.close();
+            }
+        });
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'text/event-stream' }),
+            body
+        });
+
+        const { api } = await import('./api');
+        const onEvent = vi.fn();
+        await api.streamAnomalyAnalysis(log, onEvent);
+        expect(onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'token', content: '🙂 ok' });
+    });
+
+    it('rejects malformed frames instead of ending the stream silently', async () => {
+        const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(encoder.encode('event: token\ndata: {"content":"ok"}\n\n'));
+                controller.enqueue(encoder.encode('event: token\ndata: not-json\n\n'));
+                controller.close();
+            }
+        });
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'text/event-stream' }),
+            body
+        });
+
+        const { api } = await import('./api');
+        const onEvent = vi.fn();
+        await expect(api.streamAnomalyAnalysis(log, onEvent)).rejects.toThrow();
+        expect(onEvent.mock.calls.map(([event]) => event)).toEqual([{ type: 'token', content: 'ok' }]);
+    });
+
+    it('passes the abort signal and releases the reader when cancelled', async () => {
+        const abortController = new AbortController();
+        const read = vi.fn(() => new Promise((_, reject) => {
+            abortController.signal.addEventListener('abort', () => {
+                reject(new DOMException('The request was aborted', 'AbortError'));
+            });
+        }));
+        const releaseLock = vi.fn();
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'text/event-stream' }),
+            body: {
+                getReader: () => ({
+                    read,
+                    cancel: vi.fn().mockResolvedValue(undefined),
+                    releaseLock
+                })
+            }
+        });
+
+        const { api } = await import('./api');
+        const completion = api.streamAnomalyAnalysis(log, vi.fn(), abortController.signal);
+        await vi.waitFor(() => expect(read).toHaveBeenCalledOnce());
+        abortController.abort();
+
+        await expect(completion).rejects.toMatchObject({ name: 'AbortError' });
+        expect(releaseLock).toHaveBeenCalledOnce();
+        expect(vi.mocked(global.fetch).mock.calls[0][1]?.signal).toBe(abortController.signal);
+    });
+});
