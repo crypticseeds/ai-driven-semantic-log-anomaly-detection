@@ -379,6 +379,7 @@ describe('Agent analysis streaming', () => {
             start(controller) {
                 controller.enqueue(frame.slice(0, 32));
                 controller.enqueue(frame.slice(32));
+                controller.enqueue(encoder.encode('event: done\ndata: {}\n\n'));
                 controller.close();
             }
         });
@@ -393,7 +394,10 @@ describe('Agent analysis streaming', () => {
         const { api } = await import('./api');
         const onEvent = vi.fn();
         await api.streamAnomalyAnalysis(log, onEvent);
-        expect(onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'token', content: '🙂 ok' });
+        expect(onEvent.mock.calls.map(([event]) => event)).toEqual([
+            { type: 'token', content: '🙂 ok' },
+            { type: 'done' }
+        ]);
     });
 
     it('rejects malformed frames instead of ending the stream silently', async () => {
@@ -416,6 +420,29 @@ describe('Agent analysis streaming', () => {
         const onEvent = vi.fn();
         await expect(api.streamAnomalyAnalysis(log, onEvent)).rejects.toThrow();
         expect(onEvent.mock.calls.map(([event]) => event)).toEqual([{ type: 'token', content: 'ok' }]);
+    });
+
+    it('rejects a stream that ends without a terminal event', async () => {
+        const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+                controller.enqueue(encoder.encode('event: token\ndata: {"content":"partial"}\n\n'));
+                controller.close();
+            }
+        });
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'text/event-stream' }),
+            body
+        });
+
+        const { api } = await import('./api');
+        const onEvent = vi.fn();
+        await expect(api.streamAnomalyAnalysis(log, onEvent)).rejects.toThrow(
+            'Agent analysis stream ended before completion'
+        );
+        expect(onEvent).toHaveBeenCalledExactlyOnceWith({ type: 'token', content: 'partial' });
     });
 
     it('passes the abort signal and releases the reader when cancelled', async () => {

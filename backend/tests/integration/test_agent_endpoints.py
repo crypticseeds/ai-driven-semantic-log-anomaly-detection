@@ -289,16 +289,38 @@ class TestAgentEndpoints:
 
         mock_stream.side_effect = endless_stream
 
-        async def read_two_frames_then_stop():
-            body = response.body_iterator
-            assert "event: status" in await anext(body)
-            assert "event: token" in await anext(body)
-            await body.aclose()
+        async def disconnect_after_two_frames():
+            sent = []
 
-        response = asyncio.run(agent_analyze_anomaly_stream(log_message="Error: Test error"))
-        asyncio.run(read_two_frames_then_stop())
+            async def send(message):
+                sent.append(message)
 
-        assert closed == [True]
+            async def receive():
+                body_frames = [
+                    message for message in sent if message["type"] == "http.response.body"
+                ]
+                while len(body_frames) < 2:
+                    await asyncio.sleep(0.001)
+                    body_frames = [
+                        message for message in sent if message["type"] == "http.response.body"
+                    ]
+                return {"type": "http.disconnect"}
+
+            response = await agent_analyze_anomaly_stream(log_message="Error: Test error")
+            scope = {
+                "type": "http",
+                "method": "POST",
+                "path": "/api/v1/agent/analyze-anomaly/stream",
+                "headers": [],
+                "asgi": {"version": "3.0", "spec_version": "2.3"},
+            }
+            await response(scope, receive, send)
+            await asyncio.sleep(0)
+            return list(closed)
+
+        closed_during_call = asyncio.run(disconnect_after_two_frames())
+
+        assert closed_during_call == [True]
 
     def test_list_agent_tools_endpoint(self):
         """Test GET /api/v1/agent/tools endpoint."""

@@ -1006,11 +1006,15 @@ export const api = {
         const reader = response.body.getReader();
         const decoder = new TextDecoder();
         let buffer = '';
+        let terminalEventSeen = false;
 
         const dispatchFrame = (frame: string) => {
             if (!frame.trim()) return;
             const event = parseAgentAnalysisStreamEvent(frame);
             onEvent(event);
+            if (event.type === 'done' || event.type === 'error') {
+                terminalEventSeen = true;
+            }
             if (event.type === 'error') {
                 throw new Error(event.message);
             }
@@ -1029,6 +1033,9 @@ export const api = {
 
             buffer += decoder.decode();
             dispatchFrame(buffer);
+            if (!terminalEventSeen) {
+                throw new Error('Agent analysis stream ended before completion');
+            }
         } catch (error) {
             await reader.cancel().catch(() => undefined);
             throw error;

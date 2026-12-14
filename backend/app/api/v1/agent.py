@@ -8,6 +8,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse, StreamingResponse
 from sqlalchemy.orm import Session
+from starlette.background import BackgroundTask
+from starlette.concurrency import iterate_in_threadpool
 
 from app.db.postgres import AnomalyResult, LogEntry
 from app.db.session import get_db
@@ -101,13 +103,25 @@ async def agent_analyze_anomaly_stream(
         Streaming response with analysis results
     """
     _ = include_root_cause
+    tokens = None
+    tokens_closed = False
+
+    def close_tokens():
+        nonlocal tokens_closed
+        if tokens_closed:
+            return
+        tokens_closed = True
+        close = getattr(tokens, "close", None)
+        if close:
+            close()
+
     try:
 
-        def generate():
+        async def generate():
             def sse(event, data):
                 return f"event: {event}\ndata: {json.dumps(data)}\n\n"
 
-            tokens = None
+            nonlocal tokens
             try:
                 yield sse("status", {"message": "Analyzing log..."})
                 tokens = llm_reasoning_service.stream_analyze_anomaly(
@@ -115,23 +129,24 @@ async def agent_analyze_anomaly_stream(
                     log_level=log_level,
                     log_service=log_service,
                 )
-                for token in tokens:
+                async for token in iterate_in_threadpool(tokens):
                     yield sse("token", {"content": token})
                 yield sse("done", {})
             except Exception as e:
                 logger.error(f"Error in agent analyze anomaly stream: {e}", exc_info=True)
                 yield sse("error", {"message": "Analysis stream failed. Please try again."})
             finally:
-                close = getattr(tokens, "close", None)
-                if close:
-                    close()
+                close_tokens()
 
         http_requests_total.labels(
             method="POST", endpoint="/api/v1/agent/analyze-anomaly/stream", status=200
         ).inc()
 
         return StreamingResponse(
-            generate(), media_type="text/event-stream", headers={"Cache-Control": "no-cache"}
+            generate(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache"},
+            background=BackgroundTask(close_tokens),
         )
 
     except Exception as e:
