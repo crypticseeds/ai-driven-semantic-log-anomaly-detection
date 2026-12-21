@@ -1,5 +1,7 @@
 """Unit tests for Qdrant service."""
 
+import threading
+import time
 from unittest.mock import MagicMock, patch
 from uuid import uuid4
 
@@ -255,3 +257,153 @@ class TestQdrantService:
         info = service.get_collection_info()
 
         assert info is None
+
+    @patch("app.services.qdrant_service.get_settings")
+    @patch("app.services.qdrant_service.QdrantClient")
+    def test_ensure_collection_caches_success(self, mock_qdrant_client, mock_get_settings):
+        """Test repeated ensure_collection calls reuse the cached ready state."""
+        mock_client = MagicMock()
+        mock_collection = MagicMock()
+        mock_collection.name = "log_embeddings"
+        mock_client.get_collections.return_value = MagicMock(collections=[mock_collection])
+        mock_collection_info = MagicMock()
+        mock_collection_info.config.params.vectors.size = 1536
+        mock_client.get_collection.return_value = mock_collection_info
+        mock_qdrant_client.return_value = mock_client
+
+        mock_settings = MagicMock()
+        mock_settings.qdrant_url = "https://test.qdrant.io"
+        mock_settings.qdrant_api_key = "test-key"
+        mock_settings.qdrant_collection = "log_embeddings"
+        mock_get_settings.return_value = mock_settings
+
+        service = QdrantService()
+
+        results = [service.ensure_collection() for _ in range(20)]
+
+        assert results == [True] * 20
+        assert mock_client.get_collections.call_count == 1
+        mock_client.get_collection.assert_called_once_with("log_embeddings")
+        mock_client.create_collection.assert_not_called()
+
+    @patch("app.services.qdrant_service.get_settings")
+    @patch("app.services.qdrant_service.QdrantClient")
+    def test_ensure_collection_concurrent_first_callers(
+        self, mock_qdrant_client, mock_get_settings
+    ):
+        """Test concurrent first callers perform the collection check only once."""
+        mock_client = MagicMock()
+        mock_collection = MagicMock()
+        mock_collection.name = "log_embeddings"
+
+        def slow_get_collections():
+            time.sleep(0.05)
+            return MagicMock(collections=[mock_collection])
+
+        mock_client.get_collections.side_effect = slow_get_collections
+        mock_collection_info = MagicMock()
+        mock_collection_info.config.params.vectors.size = 1536
+        mock_client.get_collection.return_value = mock_collection_info
+        mock_qdrant_client.return_value = mock_client
+
+        mock_settings = MagicMock()
+        mock_settings.qdrant_url = "https://test.qdrant.io"
+        mock_settings.qdrant_api_key = "test-key"
+        mock_settings.qdrant_collection = "log_embeddings"
+        mock_get_settings.return_value = mock_settings
+
+        service = QdrantService()
+        caller_count = 8
+        barrier = threading.Barrier(caller_count)
+        results = []
+        errors = []
+
+        def call_ensure():
+            try:
+                barrier.wait(timeout=2)
+                results.append(service.ensure_collection())
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=call_ensure) for _ in range(caller_count)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=5)
+
+        assert errors == []
+        assert results == [True] * caller_count
+        assert mock_client.get_collections.call_count == 1
+        assert mock_client.get_collection.call_count == 1
+
+    @patch("app.services.qdrant_service.get_settings")
+    @patch("app.services.qdrant_service.QdrantClient")
+    def test_ensure_collection_retries_after_failed_check(
+        self, mock_qdrant_client, mock_get_settings
+    ):
+        """Test a failed collection check is not cached and can be retried."""
+        mock_client = MagicMock()
+        mock_collection = MagicMock()
+        mock_collection.name = "log_embeddings"
+        mock_client.get_collections.side_effect = [
+            RuntimeError("qdrant unavailable"),
+            MagicMock(collections=[mock_collection]),
+        ]
+        mock_collection_info = MagicMock()
+        mock_collection_info.config.params.vectors.size = 1536
+        mock_client.get_collection.return_value = mock_collection_info
+        mock_qdrant_client.return_value = mock_client
+
+        mock_settings = MagicMock()
+        mock_settings.qdrant_url = "https://test.qdrant.io"
+        mock_settings.qdrant_api_key = "test-key"
+        mock_settings.qdrant_collection = "log_embeddings"
+        mock_get_settings.return_value = mock_settings
+
+        service = QdrantService()
+
+        assert service.ensure_collection() is False
+        assert mock_client.get_collections.call_count == 1
+
+        assert service.ensure_collection() is True
+        assert mock_client.get_collections.call_count == 2
+
+        assert service.ensure_collection() is True
+        assert mock_client.get_collections.call_count == 2
+
+    @patch("app.services.qdrant_service.get_settings")
+    @patch("app.services.qdrant_service.QdrantClient")
+    def test_ensure_collection_retries_after_failed_creation(
+        self, mock_qdrant_client, mock_get_settings
+    ):
+        """Test a failed collection creation is not cached and can be retried."""
+        mock_client = MagicMock()
+        mock_client.get_collections.return_value = MagicMock(collections=[])
+        create_attempts = 0
+
+        def create_collection(**_kwargs):
+            nonlocal create_attempts
+            create_attempts += 1
+            if create_attempts == 1:
+                raise RuntimeError("create failed")
+
+        mock_client.create_collection.side_effect = create_collection
+        mock_qdrant_client.return_value = mock_client
+
+        mock_settings = MagicMock()
+        mock_settings.qdrant_url = "https://test.qdrant.io"
+        mock_settings.qdrant_api_key = "test-key"
+        mock_settings.qdrant_collection = "log_embeddings"
+        mock_get_settings.return_value = mock_settings
+
+        service = QdrantService()
+
+        assert service.ensure_collection() is False
+        assert mock_client.create_collection.call_count == 1
+
+        assert service.ensure_collection() is True
+        assert mock_client.create_collection.call_count == 2
+
+        assert service.ensure_collection() is True
+        assert mock_client.create_collection.call_count == 2
+        assert mock_client.get_collections.call_count == 2
