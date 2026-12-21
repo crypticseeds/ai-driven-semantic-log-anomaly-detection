@@ -1,6 +1,41 @@
-# AI-Driven Semantic Log Anomaly Detection
+# AI-Assisted Observability & Incident Detection Platform
+
+**Reducing MTTR and alert fatigue in production systems using semantic log analysis, unsupervised anomaly detection, and LLM-powered incident reasoning**
 
 A production-ready log analysis platform that combines semantic search, machine learning clustering, and LLM-powered reasoning to detect anomalies and provide root cause analysis in real-time.
+
+## Operational Problem This Solves
+
+Modern distributed systems produce more log volume than responders can review during an incident. This platform targets three recurring operational problems:
+
+- **Alert fatigue** - responders spend attention on noisy, low-context notifications and miss the signals that matter. The platform aims to separate statistically unusual logs from operationally meaningful findings before they demand response.
+- **High MTTR** - slow diagnosis keeps services degraded. Bringing related log evidence, probable causes and remediation guidance together shortens the path from detection to action.
+- **Semantic drift** - as services and log formats change, yesterday's patterns become misleading and investigation playbooks lose relevance. Grouping logs by meaning keeps shifting behaviour visible without relying on brittle fixed rules.
+
+These are the concerns of production-grade observability in event-driven architectures and distributed systems. The pipeline applies AI-assisted monitoring with operational ML, uses PII and compliance-aware logging through Presidio redaction, and keeps LLM spending bounded through budget controls.
+
+## Incident Lifecycle
+
+The platform supports four stages of incident detection and response:
+
+1. **Detection** - Kafka ingests logs and Tier 1 statistical methods (IsolationForest, Z-score, IQR) score them for candidates. Severity weighting prioritises ERROR/WARN logs over routine INFO/DEBUG messages.
+2. **Validation** - Not every anomaly becomes an incident. Tier 2 LLM validation reviews high-scoring candidates and records whether the model confirms them, helping responders filter likely false positives.
+3. **Contextualisation** - HDBSCAN groups semantically similar logs, and the LangChain reasoning agent compares outliers against cluster context to identify probable root causes with confidence scores.
+4. **Actionability** - The agent returns a severity assessment (LOW/MEDIUM/HIGH/CRITICAL) and prioritised remediation steps. Severity gates alerting: low-impact findings remain reviewable, while higher severity indicates what should page a responder. Alert delivery itself is outside the current repository; severity is the field an alerting layer would consume.
+
+## Failure Modes & Tradeoffs
+
+- **Unsupervised false positives** - statistical detectors and clustering will flag unusual but harmless patterns. Log-level weighting reduces noise and LLM confirmation helps responders assess it, but they do not eliminate false positives, and threshold tuning remains necessary.
+- **Semantic drift** - as services evolve, embeddings and clusters can drift from current behaviour. Drift can make old clusters misleading and requires periodic review or retraining of baselines.
+- **Kafka consumer lag during spikes** - log bursts can outpace consumers, delaying downstream embedding and detection. Topic retention allows catch-up, but detection is delayed while lag persists.
+- **LLM latency and cost** - Tier 2 validation adds response time and API spend. The system limits LLM calls to high-scoring candidates, caches embeddings, and enforces daily budget limits as part of LLM cost governance.
+- **Partial pipeline degradation with fallback to Tier 1 detection** - LLM validation failures are caught, leaving Tier 1 statistical results in place; optional services such as Langfuse and Qdrant Cloud can be disabled. The system is designed to degrade gracefully, prioritising availability over completeness.
+
+## What I'd Improve With More Time
+
+- **Cross-signal correlation (metrics + traces)** - current analysis is log-centric. Correlating logs with Prometheus metrics and OpenTelemetry traces would provide stronger incident context and reduce reliance on a single signal.
+- **Canary-based model rollout** - changes to embedding models, thresholds or validation prompts should be trialled on a canary subset and compared against the existing baseline before wider rollout.
+- **On-call feedback loop** - capturing responder labels (confirmed incident vs false positive, useful remediation vs not) would create a feedback dataset for tuning detection thresholds and LLM validation.
 
 ## Tech Stack
 
