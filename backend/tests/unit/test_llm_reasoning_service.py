@@ -154,7 +154,6 @@ class TestLLMReasoningService:
         assert upstream.closed is True
 
     @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
-    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
     def test_analyze_anomaly_with_context(self, mock_openai_class):
         """Test anomaly analysis with context logs."""
         mock_client = MagicMock()
