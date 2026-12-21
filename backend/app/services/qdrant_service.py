@@ -1,6 +1,7 @@
 """Qdrant vector storage service for log embeddings."""
 
 import logging
+import threading
 import time
 from typing import Any
 from uuid import UUID
@@ -34,6 +35,8 @@ class QdrantService:
         self.vector_size = 1536  # text-embedding-3-small dimension
         self.timeout = settings.qdrant_timeout
         self.scroll_batch_size = settings.qdrant_scroll_batch_size
+        self._collection_ready = False
+        self._collection_lock = threading.Lock()
 
         if not settings.qdrant_url or not settings.qdrant_api_key:
             logger.warning("Qdrant credentials not configured. Vector storage will not work.")
@@ -61,57 +64,68 @@ class QdrantService:
             logger.error("Qdrant client not initialized.")
             return False
 
-        try:
-            # Check if collection exists
-            collections = self.client.get_collections().collections
-            collection_names = [col.name for col in collections]
+        if self._collection_ready:
+            return True
 
-            if self.collection_name in collection_names:
-                # Verify collection configuration
-                collection_info = self.client.get_collection(self.collection_name)
-                config = collection_info.config.params
-
-                # Check vector size matches
-                if hasattr(config, "vectors") and config.vectors.size != self.vector_size:
-                    logger.warning(
-                        f"Collection {self.collection_name} has vector size "
-                        f"{config.vectors.size}, expected {self.vector_size}"
-                    )
-                logger.info(f"Collection {self.collection_name} already exists")
+        with self._collection_lock:
+            if self._collection_ready:
                 return True
 
-            # Create collection with correct settings
-            logger.info(f"Creating collection {self.collection_name}")
-            start_time = time.time()
             try:
-                self.client.create_collection(
-                    collection_name=self.collection_name,
-                    vectors_config=models.VectorParams(
-                        size=self.vector_size,
-                        distance=Distance.COSINE,
-                    ),
-                )
-                duration = time.time() - start_time
-                qdrant_operation_duration_seconds.labels(operation="create_collection").observe(
-                    duration
-                )
-                qdrant_operations_total.labels(
-                    operation="create_collection", status="success"
-                ).inc()
-                logger.info(f"Collection {self.collection_name} created successfully")
-                self._update_vector_store_size()
-                return True
-            except Exception:
-                duration = time.time() - start_time
-                qdrant_operation_duration_seconds.labels(operation="create_collection").observe(
-                    duration
-                )
-                qdrant_operations_total.labels(operation="create_collection", status="error").inc()
-                raise
+                # Check if collection exists
+                collections = self.client.get_collections().collections
+                collection_names = [col.name for col in collections]
 
-        except Exception as e:
-            logger.error(f"Error ensuring collection: {e}", exc_info=True)
-            return False
+                if self.collection_name in collection_names:
+                    # Verify collection configuration
+                    collection_info = self.client.get_collection(self.collection_name)
+                    config = collection_info.config.params
+
+                    # Check vector size matches
+                    if hasattr(config, "vectors") and config.vectors.size != self.vector_size:
+                        logger.warning(
+                            f"Collection {self.collection_name} has vector size "
+                            f"{config.vectors.size}, expected {self.vector_size}"
+                        )
+                    logger.info(f"Collection {self.collection_name} already exists")
+                    self._collection_ready = True
+                    return True
+
+                # Create collection with correct settings
+                logger.info(f"Creating collection {self.collection_name}")
+                start_time = time.time()
+                try:
+                    self.client.create_collection(
+                        collection_name=self.collection_name,
+                        vectors_config=models.VectorParams(
+                            size=self.vector_size,
+                            distance=Distance.COSINE,
+                        ),
+                    )
+                    duration = time.time() - start_time
+                    qdrant_operation_duration_seconds.labels(operation="create_collection").observe(
+                        duration
+                    )
+                    qdrant_operations_total.labels(
+                        operation="create_collection", status="success"
+                    ).inc()
+                    logger.info(f"Collection {self.collection_name} created successfully")
+                    self._update_vector_store_size()
+                    self._collection_ready = True
+                    return True
+                except Exception:
+                    duration = time.time() - start_time
+                    qdrant_operation_duration_seconds.labels(operation="create_collection").observe(
+                        duration
+                    )
+                    qdrant_operations_total.labels(
+                        operation="create_collection", status="error"
+                    ).inc()
+                    raise
+
+            except Exception as e:
+                logger.error(f"Error ensuring collection: {e}", exc_info=True)
+                return False
 
     def store_vector(
         self,
