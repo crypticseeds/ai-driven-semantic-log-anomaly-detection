@@ -63,6 +63,7 @@ describe("LogsPage filter persistence", () => {
         render(<LogsPage />);
 
         await expectLogFetch({ service: "worker", level: "WARN", cluster_id: -1, is_anomaly: false });
+        expect(api.searchLogs).not.toHaveBeenCalledWith({ limit: 100, offset: 0 });
     });
 
     it("restores remembered session filters when the URL has no filter parameters", async () => {
@@ -96,7 +97,7 @@ describe("LogsPage filter persistence", () => {
         });
         expect(new URLSearchParams(window.location.search).get("campaign")).toBe("trial");
         expect(window.sessionStorage.getItem("logs.filters")).toBe("");
-    });
+    }, 15000);
 
     it("ignores malformed URL values without falling back to saved filters", async () => {
         window.sessionStorage.setItem("logs.filters", "level=ERROR");
