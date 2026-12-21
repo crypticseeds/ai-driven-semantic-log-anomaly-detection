@@ -2,8 +2,9 @@
 
 import { LogEntry } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { AlertTriangle, ChevronRight, Info, AlertCircle, Bug, Shield } from "lucide-react";
+import { AlertTriangle, ChevronRight, Info, AlertCircle, Bug, Shield, Check, Copy } from "lucide-react";
 import { useState } from "react";
+import { Button } from "@/components/ui/button";
 
 interface LogRowProps {
     log: LogEntry;
@@ -30,14 +31,75 @@ const LEVEL_BG: Record<string, string> = {
     DEBUG: "bg-gray-500/10",
 }
 
+const JSON_TOKEN_PATTERN = /("(?:\\.|[^"\\])*"(?:\s*:)?|\btrue\b|\bfalse\b|\bnull\b|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+
+const JSON_TOKEN_COLORS: Record<string, string> = {
+    key: "text-sky-600 dark:text-sky-400",
+    string: "text-emerald-600 dark:text-emerald-400",
+    number: "text-amber-600 dark:text-amber-400",
+    boolean: "text-violet-600 dark:text-violet-400",
+    null: "text-rose-600 dark:text-rose-400",
+};
+
+function jsonTokenType(token: string) {
+    if (token.startsWith('"')) return token.endsWith(":") ? "key" : "string";
+    if (token === "true" || token === "false") return "boolean";
+    if (token === "null") return "null";
+    if (/^-?\d/.test(token)) return "number";
+    return null;
+}
+
+function JsonSyntaxHighlighting({ metadata }: { metadata: Record<string, any> }) {
+    const json = JSON.stringify(metadata, null, 2);
+
+    return (
+        <pre
+            aria-label="Log metadata JSON"
+            className="text-muted-foreground bg-muted p-2 rounded block w-full max-w-full max-h-80 overflow-auto whitespace-pre text-xs"
+        >
+            <code>
+                {json.split(JSON_TOKEN_PATTERN).map((token, index) => {
+                    const type = jsonTokenType(token);
+                    return type ? (
+                        <span key={index} data-json-token={type} className={JSON_TOKEN_COLORS[type]}>
+                            {token}
+                        </span>
+                    ) : token;
+                })}
+            </code>
+        </pre>
+    );
+}
+
 export function LogRow({ log }: LogRowProps) {
     const [expanded, setExpanded] = useState(false);
+    const [copyStatus, setCopyStatus] = useState<"idle" | "copied" | "error">("idle");
     const Icon = LEVEL_ICONS[log.level] || Info;
     const colorClass = LEVEL_COLORS[log.level] || "text-gray-500";
     const bgClass = LEVEL_BG[log.level] || "bg-gray-500/10";
 
     const hasPII = log.pii_entities_detected && Object.keys(log.pii_entities_detected).length > 0;
     const displayMessage = log.redacted_message || log.message;
+
+    const copyLogDetails = async (event: React.MouseEvent<HTMLButtonElement>) => {
+        event.stopPropagation();
+        setCopyStatus("idle");
+
+        const details = [
+            `Message: ${log.message}`,
+            `Timestamp: ${log.timestamp}`,
+            `Service: ${log.service}`,
+            `Level: ${log.level}`,
+        ].join("\n");
+
+        try {
+            if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
+            await navigator.clipboard.writeText(details);
+            setCopyStatus("copied");
+        } catch {
+            setCopyStatus("error");
+        }
+    };
 
     return (
         <div className={cn(
@@ -85,11 +147,32 @@ export function LogRow({ log }: LogRowProps) {
                     )}
                     <span className="truncate">{displayMessage}</span>
                 </div>
+
+                <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label="Copy full log details"
+                    title="Copy message, timestamp, service, and level"
+                    onClick={copyLogDetails}
+                    className="ml-auto h-7 shrink-0 px-2 text-xs text-muted-foreground"
+                >
+                    {copyStatus === "copied" ? <Check className="h-3.5 w-3.5 text-emerald-500" /> :
+                        copyStatus === "error" ? <AlertCircle className="h-3.5 w-3.5 text-destructive" /> :
+                            <Copy className="h-3.5 w-3.5" />}
+                    <span aria-live="polite">
+                        {copyStatus === "copied" ? "Copied" : copyStatus === "error" ? "Copy failed" : "Copy"}
+                    </span>
+                </Button>
             </div>
 
             {expanded && (
-                <div className="px-10 py-4 bg-muted/20 border-t border-border/50 text-xs space-y-3 animate-in slide-in-from-top-2 duration-200">
-                    <div className="grid grid-cols-[120px_1fr] gap-3">
+                <div
+                    role="region"
+                    aria-label="Full log details"
+                    className="px-10 py-4 bg-muted/20 border-t border-border/50 text-xs space-y-3 animate-in slide-in-from-top-2 duration-200 max-h-[60vh] overflow-y-auto"
+                >
+                    <div className="grid grid-cols-[120px_minmax(0,1fr)] gap-3">
                         <span className="text-muted-foreground font-semibold">ID:</span>
                         <span 
                             className="text-foreground font-mono cursor-pointer hover:bg-muted/50 px-1 py-0.5 rounded transition-colors select-all" 
@@ -107,7 +190,7 @@ export function LogRow({ log }: LogRowProps) {
                         </span>
 
                         <span className="text-muted-foreground font-semibold">Timestamp:</span>
-                        <span className="text-foreground font-mono">{new Date(log.timestamp).toLocaleString()}</span>
+                        <time className="text-foreground font-mono" dateTime={log.timestamp}>{log.timestamp}</time>
 
                         <span className="text-muted-foreground font-semibold">Service:</span>
                         <span className="text-foreground">{log.service}</span>
@@ -137,7 +220,49 @@ export function LogRow({ log }: LogRowProps) {
                         {log.anomaly_score !== undefined && (
                             <>
                                 <span className="text-muted-foreground font-semibold">Anomaly Score:</span>
-                                <span className="text-foreground">{log.anomaly_score.toFixed(4)}</span>
+                                <span className="text-foreground">{log.anomaly_score}</span>
+                            </>
+                        )}
+
+                        {log.detection_method !== undefined && (
+                            <>
+                                <span className="text-muted-foreground font-semibold">Detection Method:</span>
+                                <span className="text-foreground">{log.detection_method}</span>
+                            </>
+                        )}
+
+                        {log.llm_reasoning !== undefined && (
+                            <>
+                                <span className="text-muted-foreground font-semibold">LLM Reasoning:</span>
+                                <span className="text-foreground whitespace-pre-wrap break-words">{log.llm_reasoning}</span>
+                            </>
+                        )}
+
+                        {log.llm_validated !== undefined && (
+                            <>
+                                <span className="text-muted-foreground font-semibold">LLM Validated:</span>
+                                <span className="text-foreground">{log.llm_validated ? "Yes" : "No"}</span>
+                            </>
+                        )}
+
+                        {log.hybrid_tier !== undefined && (
+                            <>
+                                <span className="text-muted-foreground font-semibold">Hybrid Tier:</span>
+                                <span className="text-foreground">{log.hybrid_tier}</span>
+                            </>
+                        )}
+
+                        {log.created_at !== undefined && (
+                            <>
+                                <span className="text-muted-foreground font-semibold">Created At:</span>
+                                <time className="text-foreground font-mono" dateTime={log.created_at}>{log.created_at}</time>
+                            </>
+                        )}
+
+                        {log.pii_redacted !== undefined && (
+                            <>
+                                <span className="text-muted-foreground font-semibold">PII Redacted:</span>
+                                <span className="text-foreground">{log.pii_redacted ? "Yes" : "No"}</span>
                             </>
                         )}
 
@@ -154,14 +279,8 @@ export function LogRow({ log }: LogRowProps) {
                             </>
                         )}
 
-                        {log.metadata && Object.keys(log.metadata).length > 0 && (
-                            <>
-                                <span className="text-muted-foreground font-semibold">Metadata:</span>
-                                <code className="text-muted-foreground bg-muted p-2 rounded block w-full overflow-x-auto text-xs">
-                                    {JSON.stringify(log.metadata, null, 2)}
-                                </code>
-                            </>
-                        )}
+                        <span className="text-muted-foreground font-semibold">Metadata:</span>
+                        <JsonSyntaxHighlighting metadata={log.metadata || {}} />
                     </div>
                 </div>
             )}
