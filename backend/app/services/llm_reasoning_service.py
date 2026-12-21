@@ -5,10 +5,12 @@ import logging
 from collections.abc import Iterator
 from typing import Any
 
-from openai import OpenAI, RateLimitError
+from openai import RateLimitError
 
 from app.config import get_settings
+from app.observability.otel import get_openai_class
 
+LangfuseOpenAI = get_openai_class()
 logger = logging.getLogger(__name__)
 
 
@@ -35,7 +37,7 @@ class LLMReasoningService:
             logger.warning("OpenAI API key not configured. LLM reasoning will not work.")
             self.client = None
         else:
-            self.client = OpenAI(api_key=settings.openai_api_key)
+            self.client = LangfuseOpenAI(api_key=settings.openai_api_key)
         self.model = "gpt-4o-mini"  # Cost-effective model for reasoning
 
     def analyze_anomaly(

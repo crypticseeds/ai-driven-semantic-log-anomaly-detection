@@ -1,4 +1,4 @@
-"""OpenTelemetry instrumentation setup."""
+"""OpenTelemetry instrumentation with isolated system and LLM tracing."""
 
 import logging
 
@@ -8,97 +8,114 @@ from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 from opentelemetry.instrumentation.sqlalchemy import SQLAlchemyInstrumentor
 from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import ReadableSpan, TracerProvider
-from opentelemetry.sdk.trace.export import BatchSpanProcessor, SpanExporter
+from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
-
 settings = get_settings()
 
-# # Initialize Langfuse (with error handling for compatibility issues)
-# langfuse_client = None
-# try:
-#     from langfuse import Langfuse
-#
-#     if settings.langfuse_secret_key and settings.langfuse_public_key:
-#         langfuse_client = Langfuse(
-#             secret_key=settings.langfuse_secret_key,
-#             public_key=settings.langfuse_public_key,
-#             host=settings.langfuse_host,
-#         )
-# except Exception as e:
-#     logger.warning(f"Failed to initialize Langfuse: {e}. Continuing without Langfuse support.")
+# Langfuse's isolated provider filters these non-LLM instrumentation scopes.
+# OpenAI and LangChain are deliberately absent so their LLM spans remain.
+BLOCKED_INSTRUMENTATION_SCOPES = [
+    "opentelemetry.instrumentation.asyncio",
+    "opentelemetry.instrumentation.fastapi",
+    "opentelemetry.instrumentation.grpc",
+    "opentelemetry.instrumentation.httpx",
+    "opentelemetry.instrumentation.kafka",
+    "opentelemetry.instrumentation.kafka-python",
+    "opentelemetry.instrumentation.logging",
+    "opentelemetry.instrumentation.requests",
+    "opentelemetry.instrumentation.sqlalchemy",
+    "opentelemetry.instrumentation.urllib",
+    "opentelemetry.instrumentation.urllib3",
+]
+
+langfuse_client = None
 
 
 class FilteringBatchSpanProcessor(BatchSpanProcessor):
-    """BatchSpanProcessor that filters out specific spans."""
-
-    def __init__(self, exporter: SpanExporter):
-        super().__init__(exporter)
+    """BatchSpanProcessor that filters out noisy infrastructure spans."""
 
     def on_end(self, span: ReadableSpan) -> None:
-        """Process the ended span."""
+        """Process only spans that survive the infrastructure filter."""
         if self._should_drop(span):
             return
         super().on_end(span)
 
     def _should_drop(self, span: ReadableSpan) -> bool:
-        """Check if span should be dropped."""
+        """Check whether a span should be dropped."""
         name = span.name
-
-        # Exact matches
         if name in ["connect", "GET /metrics", "GET /", "GET /docs"]:
             return True
-
-        # Prefix matches
         return any(
             name.startswith(prefix) for prefix in ["SELECT", "INSERT", "OPTIONS ", "GET /health"]
         )
 
 
-def setup_opentelemetry():
-    """Setup OpenTelemetry instrumentation."""
-    resource = Resource.create(
+def _service_resource() -> Resource:
+    return Resource.create(
         {
             "service.name": settings.otel_service_name,
             "service.version": settings.app_version,
         }
     )
 
-    # 1. Global Provider (for System Logs -> Tempo)
-    # This provider is set as the global default, so all auto-instrumentation (FastAPI, SQLAlchemy) uses it.
-    global_provider = TracerProvider(resource=resource)
 
-    # Configure Tempo Exporter with Filtering
+def setup_opentelemetry():
+    """Set up global system tracing for FastAPI/SQLAlchemy via Tempo."""
+    global_provider = TracerProvider(resource=_service_resource())
     tempo_exporter = OTLPSpanExporter(endpoint=settings.otel_exporter_otlp_endpoint)
-    tempo_processor = FilteringBatchSpanProcessor(tempo_exporter)
-    global_provider.add_span_processor(tempo_processor)
-
-    # Set as GLOBAL provider
+    global_provider.add_span_processor(FilteringBatchSpanProcessor(tempo_exporter))
     trace.set_tracer_provider(global_provider)
-
-    # 2. Isolated Provider (for Langfuse -> Langfuse)
-    # This provider is NOT set as global. It is only used by the Langfuse SDK.
-    # This ensures that system logs (which use global_provider) NEVER reach Langfuse.
-    # if settings.langfuse_secret_key and settings.langfuse_public_key:
-    #     try:
-    #         langfuse_provider = TracerProvider(resource=resource)
-    #
-    #         # Initialize Langfuse with the ISOLATED provider
-    #         langfuse = Langfuse(
-    #             secret_key=settings.langfuse_secret_key,
-    #             public_key=settings.langfuse_public_key,
-    #             host=settings.langfuse_host,
-    #             tracer_provider=langfuse_provider
-    #         )
-    #         # Langfuse automatically adds its BatchedSpanProcessor to the provider passed in `tracer_provider`
-    #         logger.info("Langfuse initialized with Isolated TracerProvider.")
-    #
-    #     except Exception as e:
-    #         logger.warning(f"Failed to initialize Langfuse: {e}. Continuing without Langfuse support.")
-
     return global_provider
+
+
+def setup_langfuse():
+    """Initialize Langfuse with an isolated, filtered, non-global provider."""
+    global langfuse_client
+    if langfuse_client is not None:
+        return langfuse_client
+    if not settings.langfuse_secret_key or not settings.langfuse_public_key:
+        logger.info("Langfuse credentials not configured; LLM tracing is disabled")
+        return None
+
+    try:
+        from langfuse import Langfuse
+
+        isolated_provider = TracerProvider(resource=_service_resource())
+        langfuse_client = Langfuse(
+            public_key=settings.langfuse_public_key,
+            secret_key=settings.langfuse_secret_key,
+            host=settings.langfuse_host,
+            tracer_provider=isolated_provider,
+            blocked_instrumentation_scopes=BLOCKED_INSTRUMENTATION_SCOPES,
+        )
+        logger.info("Langfuse initialized with isolated LLM-only tracing")
+    except Exception as exc:
+        langfuse_client = None
+        logger.warning(
+            f"Failed to initialize Langfuse: {exc}. Continuing without Langfuse support."
+        )
+    return langfuse_client
+
+
+def get_langfuse_client():
+    """Return the configured Langfuse singleton, if tracing is enabled."""
+    return langfuse_client
+
+
+def get_openai_class():
+    """Load Langfuse's process-wide OpenAI patch only after setup succeeds."""
+    from openai import OpenAI
+
+    if setup_langfuse() is None:
+        return OpenAI
+    try:
+        from langfuse.openai import OpenAI as LangfuseOpenAI
+    except ImportError:
+        return OpenAI
+    return LangfuseOpenAI
 
 
 def instrument_fastapi(app):
