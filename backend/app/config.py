@@ -14,6 +14,7 @@ For CI/CD with token:
 """
 
 from functools import lru_cache
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -217,6 +218,18 @@ class Settings(BaseSettings):
     llm_validation_confidence_threshold: float = Field(
         default=0.6,
         description="Minimum LLM confidence to confirm anomaly (0.0 to 1.0)",
+    )
+    incident_grouping: Literal["service", "episode", "detection"] = Field(
+        default="service",
+        description=(
+            "How detections are grouped into incidents: 'service' keeps one open incident"
+            " per service, 'episode' starts a new incident per service once its latest"
+            " episode has been idle, 'detection' creates one incident per detection"
+        ),
+    )
+    incident_episode_idle_minutes: int = Field(
+        default=30,
+        description="Idle minutes after which 'episode' grouping starts a new incident",
     )
 
     # Embedding Pipeline Configuration

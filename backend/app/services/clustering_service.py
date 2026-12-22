@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db.postgres import AnomalyResult, ClusteringMetadata, LogEntry
 from app.db.session import get_db
+from app.services.incident_service import incident_service
 from app.services.llm_reasoning_service import llm_reasoning_service
 from app.services.qdrant_service import qdrant_service
 
@@ -212,6 +213,13 @@ class ClusteringService:
             if created_session and db:
                 db.close()
 
+    def _generate_incidents(self, db: Session, log_ids: list[UUID], **kwargs: object) -> None:
+        """Raise or update incidents for flagged logs. A failure must not break clustering."""
+        try:
+            incident_service.generate_incidents(log_ids, db, **kwargs)
+        except Exception as e:
+            logger.warning(f"Incident generation failed: {e}")
+
     def _store_cluster_assignments(self, cluster_assignments: dict[str, int], db: Session) -> None:
         """Store cluster assignments in AnomalyResult table.
 
@@ -221,6 +229,7 @@ class ClusteringService:
         """
         try:
             stored_count = 0
+            outlier_ids: list[UUID] = []
             for log_id_str, cluster_id in cluster_assignments.items():
                 try:
                     log_id = UUID(log_id_str)
@@ -246,9 +255,13 @@ class ClusteringService:
                         db.add(anomaly_result)
 
                     stored_count += 1
+                    if cluster_id == -1:
+                        outlier_ids.append(log_id)
                 except ValueError:
                     logger.warning(f"Invalid UUID format: {log_id_str}")
                     continue
+
+            self._generate_incidents(db, outlier_ids)
 
             db.commit()
             logger.info(f"Stored {stored_count} cluster assignments in database")
@@ -448,6 +461,8 @@ class ClusteringService:
                                 f"LLM confirmed HDBSCAN outlier for log_id: {log_id} "
                                 f"(confidence: {llm_confidence:.2f})"
                             )
+                            # Only a positive, threshold-passing verdict validates the incident
+                            self._generate_incidents(db, [log_id], llm_validated=True)
                         else:
                             logger.debug(
                                 f"LLM did not confirm HDBSCAN outlier for log_id: {log_id} "
