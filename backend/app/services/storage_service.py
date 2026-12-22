@@ -15,6 +15,7 @@ from app.db.postgres import AnomalyResult, LogEntry
 from app.db.session import get_db
 from app.models.log import ProcessedLogEntry
 from app.services.embedding_service import BudgetExceededError, embedding_service
+from app.services.incident_service import incident_service
 
 logger = logging.getLogger(__name__)
 
@@ -338,6 +339,8 @@ class StorageService:
                     and llm_confidence >= settings.llm_validation_confidence_threshold
                 ):
                     logger.info(f"LLM validated anomaly for log_id: {log_id}")
+                    # Only a positive, threshold-passing verdict validates the incident
+                    incident_service.generate_incidents([log_id], db, llm_validated=True)
                 else:
                     logger.info(f"LLM did not confirm anomaly for log_id: {log_id}")
 
