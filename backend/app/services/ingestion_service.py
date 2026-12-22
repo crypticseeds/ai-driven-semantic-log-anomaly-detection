@@ -19,6 +19,7 @@ from uuid import UUID
 from app.config import get_settings
 from app.models.log import ProcessedLogEntry, RawLogEntry
 from app.services.kafka_service import kafka_service
+from app.services.live_log_feed import live_log_feed
 from app.services.log_aggregator import log_aggregator
 from app.services.metadata_extractor import metadata_extractor
 from app.services.pii_service import pii_service
@@ -189,6 +190,9 @@ class IngestionService:
             if not log_id:
                 logger.warning("Failed to save log entry to database")
                 return False
+
+            # LIVE FEED: Push the stored log to connected dashboard clients
+            live_log_feed.publish(log_id, processed_log)
 
             # Send to logs-processed topic
             processed_data = processed_log.model_dump()
