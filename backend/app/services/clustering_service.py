@@ -329,7 +329,25 @@ class ClusteringService:
                 for log in normal_logs
             ]
 
-            # Validate each outlier with LLM (Tier 2 validation)
+            # Validate outliers with LLM in one structured request per bounded batch (Tier 2 validation)
+            outliers_with_logs = [log_id for log_id in outliers_to_analyze if log_id in log_dict]
+            batch_results = llm_reasoning_service.detect_anomalies_batch(
+                [
+                    {
+                        "message": log_dict[log_id].message,
+                        "level": log_dict[log_id].level,
+                        "service": log_dict[log_id].service,
+                    }
+                    for log_id in outliers_with_logs
+                ],
+                context_logs=context_logs,
+            )
+            # Outliers whose batched result is missing or unusable fall back to sequential validation
+            batch_validations = {
+                log_id: result
+                for log_id, result in zip(outliers_with_logs, batch_results, strict=True)
+                if result is not None
+            }
             settings = get_settings()
             validated_count = 0
             confirmed_count = 0
@@ -374,12 +392,14 @@ class ClusteringService:
                         )
 
                 # Run LLM detection (validation) and ensure explanation is always generated
-                llm_result = llm_reasoning_service.detect_anomaly(
-                    log_message=log_entry.message,
-                    log_level=log_entry.level,
-                    log_service=log_entry.service,
-                    context_logs=context_logs,
-                )
+                llm_result = batch_validations.get(log_id)
+                if llm_result is None:
+                    llm_result = llm_reasoning_service.detect_anomaly(
+                        log_message=log_entry.message,
+                        log_level=log_entry.level,
+                        log_service=log_entry.service,
+                        context_logs=context_logs,
+                    )
 
                 # Get or create anomaly result
                 anomaly_result = (

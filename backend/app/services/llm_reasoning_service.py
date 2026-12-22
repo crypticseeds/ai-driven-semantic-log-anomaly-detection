@@ -13,6 +13,82 @@ from app.observability.otel import get_openai_class
 LangfuseOpenAI = get_openai_class()
 logger = logging.getLogger(__name__)
 
+# Upper bound on outlier validations sent in one structured LLM request.
+OUTLIER_VALIDATION_BATCH_SIZE = 5
+
+# Strict response schema for batched outlier validation; "index" echoes the candidate's
+# position in the request so each result can be matched back to its log entry.
+OUTLIER_VALIDATION_BATCH_RESPONSE_FORMAT = {
+    "type": "json_schema",
+    "json_schema": {
+        "name": "outlier_validation_batch",
+        "strict": True,
+        "schema": {
+            "type": "object",
+            "properties": {
+                "results": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "index": {"type": "integer"},
+                            "is_anomaly": {"type": "boolean"},
+                            "confidence": {"type": "number"},
+                            "reasoning": {"type": "string"},
+                        },
+                        "required": ["index", "is_anomaly", "confidence", "reasoning"],
+                        "additionalProperties": False,
+                    },
+                }
+            },
+            "required": ["results"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+def _match_batch_results(payload: Any, count: int) -> list[dict[str, Any] | None]:
+    """Align a batched validation response with the request's entries by their index.
+
+    Returns one entry per request position. A position stays None when the response
+    has no usable results, or its result is missing, malformed, duplicated or out of
+    range, so the caller validates that entry sequentially instead.
+    """
+    matched: list[dict[str, Any] | None] = [None] * count
+    results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(results, list):
+        logger.warning("Batched LLM response has no results list, so none of it can be matched")
+        return matched
+
+    for item in results:
+        try:
+            index = item["index"]
+            is_anomaly = item["is_anomaly"]
+            confidence = item["confidence"]
+            reasoning = item["reasoning"]
+            if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < count:
+                raise ValueError(f"index {index!r} is outside the batch")
+            if (
+                not isinstance(is_anomaly, bool)
+                or isinstance(confidence, bool)
+                or not isinstance(reasoning, str)
+            ):
+                raise ValueError("result fields have the wrong types")
+            if matched[index] is not None:
+                raise ValueError(f"duplicate index {index}")
+            confidence = float(confidence)
+        except (KeyError, TypeError, ValueError) as e:
+            logger.warning(f"Discarding unmatched batched LLM result {item!r}: {e}")
+            continue
+        matched[index] = {
+            "is_anomaly": is_anomaly,
+            "confidence": confidence,
+            "reasoning": reasoning,
+        }
+
+    return matched
+
 
 class LLMReasoningService:
     """Service for using LLM to detect and explain anomalous log entries.
@@ -297,6 +373,88 @@ Consider:
         except Exception as e:
             logger.error(f"Error in LLM anomaly detection: {e}", exc_info=True)
             return None
+
+    def detect_anomalies_batch(
+        self,
+        log_entries: list[dict[str, str | None]],
+        context_logs: list[dict[str, Any]] | None = None,
+        max_batch_size: int = OUTLIER_VALIDATION_BATCH_SIZE,
+    ) -> list[dict[str, Any] | None]:
+        """Validate a batch of log entries with one structured LLM request per bounded chunk.
+
+        Each request carries at most ``max_batch_size`` entries and asks the model to
+        echo every entry's index, so results are matched back by index rather than
+        by their position in the response.
+
+        Args:
+            log_entries: Log entries with message, level and service keys
+            context_logs: Optional list of similar/normal logs shared by every entry
+            max_batch_size: Upper bound on entries sent in one request
+
+        Returns:
+            One detect_anomaly()-shaped dict per input position. A position is None when
+            the response for its chunk failed, or its result is missing, malformed or
+            cannot be matched safely; the caller should validate those sequentially.
+        """
+        results: list[dict[str, Any] | None] = [None] * len(log_entries)
+        if not self.client:
+            logger.warning("OpenAI client not initialized. Skipping batched LLM detection.")
+            return results
+
+        context_text = ""
+        if context_logs:
+            context_text = "\n\nSimilar normal logs for context:\n"
+            for i, log in enumerate(context_logs[:5], 1):  # Limit to 5 context logs
+                context_text += f"{i}. [{log.get('level', 'N/A')}] {log.get('message', '')}\n"
+
+        for start in range(0, len(log_entries), max_batch_size):
+            batch = log_entries[start : start + max_batch_size]
+            candidates = "\n".join(
+                f"{i}. [{entry.get('level') or 'N/A'}] {entry.get('service') or 'N/A'}: "
+                f"{entry.get('message')}"
+                for i, entry in enumerate(batch)
+            )
+
+            prompt = f"""You are a log analysis expert. Analyze each of the following {len(batch)} log entries and determine whether it is anomalous.
+
+Log Entries:
+{candidates}
+{context_text}
+
+Respond with exactly one result for every log entry, using its listed number as "index".
+For each log entry consider:
+1. Unusual patterns compared to normal logs
+2. Error severity and frequency
+3. Context and service behavior
+4. Potential security or operational issues"""
+
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": "You are an expert log analyst. Always respond with valid JSON only, no additional text.",
+                        },
+                        {"role": "user", "content": prompt},
+                    ],
+                    max_tokens=400 * len(batch),
+                    temperature=0.2,  # Lower temperature for more consistent classification
+                    response_format=OUTLIER_VALIDATION_BATCH_RESPONSE_FORMAT,
+                )
+
+                content = response.choices[0].message.content
+                results[start : start + len(batch)] = _match_batch_results(
+                    json.loads(content), len(batch)
+                )
+            except json.JSONDecodeError as e:
+                logger.warning(f"Failed to parse batched LLM JSON response: {e}")
+            except RateLimitError as e:
+                logger.warning(f"OpenAI rate limit exceeded for batched LLM detection: {e}")
+            except Exception as e:
+                logger.error(f"Error in batched LLM anomaly detection: {e}", exc_info=True)
+
+        return results
 
     def analyze_anomaly_with_root_cause(
         self,
