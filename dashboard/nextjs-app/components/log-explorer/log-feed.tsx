@@ -1,14 +1,18 @@
 "use client";
 
-import { LogEntry } from "@/lib/api";
 import { LogRow } from "./log-row";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AlertCircle } from "lucide-react";
-import { useEffect, useState, useCallback, useMemo } from "react";
-import { api, APIError } from "@/lib/api";
+import { useEffect, useRef, useState, useCallback, useMemo } from "react";
+import { api, APIError, LogEntry } from "@/lib/api";
 import { Button } from "@/components/ui/button";
 import { RefreshCw } from "lucide-react";
+import { cn } from "@/lib/utils";
+import { useLiveLogFeed } from "./use-live-log-feed";
+
+// The view keeps at most one REST page of entries; older live rows drop off the bottom.
+const MAX_LOGS = 100;
 
 interface LogFeedProps {
     filters?: {
@@ -20,19 +24,40 @@ interface LogFeedProps {
     };
 }
 
+// A live entry can only be matched against what is known at ingestion time;
+// cluster and anomaly filters need the detection results and wait for the REST snapshot.
+function matchesFilters(log: LogEntry, filters: LogFeedProps["filters"]): boolean {
+    if (!filters) return true;
+    if (filters.cluster_id !== undefined || filters.is_anomaly !== undefined) return false;
+    if (filters.level && log.level.toUpperCase() !== filters.level.toUpperCase()) return false;
+    if (filters.service && !log.service.toLowerCase().includes(filters.service.toLowerCase())) {
+        return false;
+    }
+    if (filters.query && !log.message.toLowerCase().includes(filters.query.toLowerCase())) {
+        return false;
+    }
+    return true;
+}
+
 export function LogFeed({ filters = {} }: LogFeedProps) {
     const [logs, setLogs] = useState<LogEntry[]>([]);
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [refreshing, setRefreshing] = useState(false);
+    // Snapshot reloads in flight, each collecting the ids of rows delivered live
+    // since its request was sent. Its snapshot was taken before those rows were stored.
+    const syncing = useRef<Set<string>[]>([]);
 
     // Stabilize filters object to prevent unnecessary re-renders
     const stableFilters = useMemo(() => filters, [filters]);
 
-    const fetchLogs = useCallback(async (showRefreshing = false) => {
+    const fetchLogs = useCallback(async (mode: "load" | "refresh" | "sync" = "load") => {
+        // A reset reload must not erase rows that reach the browser while it runs.
+        const liveDuringSync = mode === "sync" ? new Set<string>() : null;
         try {
-            if (showRefreshing) setRefreshing(true);
-            else setLoading(true);
+            if (liveDuringSync) syncing.current.push(liveDuringSync);
+            if (mode === "refresh") setRefreshing(true);
+            else if (mode === "load") setLoading(true);
             setError(null);
 
             const response = await api.searchLogs({
@@ -41,7 +66,17 @@ export function LogFeed({ filters = {} }: LogFeedProps) {
                 offset: 0,
             });
 
-            setLogs(response.logs || []);
+            const snapshot = response.logs || [];
+            if (liveDuringSync) {
+                // Such rows are newer than the snapshot; absent ones stay above it.
+                const listed = new Set(snapshot.map((log) => log.id));
+                setLogs((current) => [
+                    ...current.filter((log) => liveDuringSync.has(log.id) && !listed.has(log.id)),
+                    ...snapshot,
+                ].slice(0, MAX_LOGS));
+            } else {
+                setLogs(snapshot);
+            }
         } catch (err) {
             let message = "Failed to load logs. Please check your connection.";
             
@@ -73,6 +108,7 @@ export function LogFeed({ filters = {} }: LogFeedProps) {
                 });
             }
         } finally {
+            syncing.current = syncing.current.filter((ids) => ids !== liveDuringSync);
             setLoading(false);
             setRefreshing(false);
         }
@@ -81,6 +117,23 @@ export function LogFeed({ filters = {} }: LogFeedProps) {
     useEffect(() => {
         fetchLogs();
     }, [fetchLogs]);
+
+    const { status: liveStatus, resume: resumeLiveFeed } = useLiveLogFeed({
+        onLogs: useCallback(
+            (incoming: LogEntry[]) => {
+                const fresh = incoming.filter((log) => matchesFilters(log, stableFilters));
+                syncing.current.forEach((ids) => fresh.forEach((log) => ids.add(log.id)));
+                setLogs((current) => {
+                    const known = new Set(current.map((log) => log.id));
+                    const unseen = fresh.filter((log) => !known.has(log.id));
+                    return unseen.length ? [...unseen, ...current].slice(0, MAX_LOGS) : current;
+                });
+            },
+            [stableFilters],
+        ),
+        // A snapshot reload replaces the list, so rows already shown are not repeated.
+        onReset: useCallback(() => fetchLogs("sync"), [fetchLogs]),
+    });
 
     if (loading) {
         return (
@@ -137,12 +190,43 @@ export function LogFeed({ filters = {} }: LogFeedProps) {
                 <div className="w-16">Level</div>
                 <div className="w-32 hidden md:block">Service</div>
                 <div className="flex-1">Message</div>
+                {liveStatus === "paused" ? (
+                    <Button
+                        variant="ghost"
+                        size="sm"
+                        onClick={resumeLiveFeed}
+                        className="h-6 px-2 ml-auto text-xs"
+                    >
+                        Resume live updates
+                    </Button>
+                ) : (
+                    <span
+                        role="status"
+                        className={cn(
+                            "flex items-center gap-1.5 ml-auto text-xs font-medium",
+                            liveStatus === "live" ? "text-green-500" : "text-yellow-500"
+                        )}
+                    >
+                        <span
+                            className={cn(
+                                "h-1.5 w-1.5 rounded-full",
+                                liveStatus === "live" ? "bg-green-500" : "bg-yellow-500",
+                                liveStatus !== "live" && "animate-pulse"
+                            )}
+                        />
+                        {liveStatus === "live"
+                            ? "Live"
+                            : liveStatus === "connecting"
+                              ? "Connecting"
+                              : "Reconnecting"}
+                    </span>
+                )}
                 <Button
                     variant="ghost"
                     size="sm"
-                    onClick={() => fetchLogs(true)}
+                    onClick={() => fetchLogs("refresh")}
                     disabled={refreshing}
-                    className="h-6 w-6 p-0 ml-auto"
+                    className="h-6 w-6 p-0 ml-2"
                 >
                     <RefreshCw className={refreshing ? "animate-spin" : ""} />
                 </Button>

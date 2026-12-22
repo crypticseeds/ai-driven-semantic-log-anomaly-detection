@@ -1,7 +1,8 @@
 import React from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, LogEntry, LogSearchParams } from "@/lib/api";
+import { FakeWebSocket } from "@/components/log-explorer/fake-websocket";
 import LogsPage from "./page";
 
 Object.assign(globalThis, { React });
@@ -45,10 +46,14 @@ describe("LogsPage filter persistence", () => {
             limit: 100,
             offset: 0,
         });
+        // The log view opens a live feed; keep it scripted instead of touching the network.
+        FakeWebSocket.reset();
+        vi.stubGlobal("WebSocket", FakeWebSocket);
     });
 
     afterEach(() => {
         cleanup();
+        vi.unstubAllGlobals();
         vi.restoreAllMocks();
     });
 
@@ -108,4 +113,46 @@ describe("LogsPage filter persistence", () => {
         await expectLogFetch({});
         expect(window.sessionStorage.getItem("logs.filters")).toBe("");
     }, 15000);
+
+    it("renders logs streamed over the live feed in the log view", async () => {
+        const streamedLog: LogEntry = {
+            id: "0d4c3b2a-1234-5678-9abc-def012345678",
+            timestamp: "2026-12-12T10:12:13.000Z",
+            service: "worker",
+            level: "ERROR",
+            message: "Streamed failure",
+            metadata: {},
+        };
+        // The backend commits a streamed row before publishing it, so the reload
+        // the feed triggers on connect already returns it.
+        let snapshots = 0;
+        vi.mocked(api.searchLogs).mockImplementation(async () => {
+            snapshots += 1;
+            const logs = snapshots === 1 ? [facetLog] : [streamedLog, facetLog];
+            return { logs, total: logs.length, limit: 100, offset: 0 };
+        });
+
+        render(<LogsPage />);
+
+        await expectLogFetch({});
+        const socket = FakeWebSocket.instances[0];
+        act(() => socket.open());
+        act(() => socket.receive({ type: "reset", sequence: 1 }));
+        act(() => {
+            socket.receive({
+                type: "log",
+                sequence: 2,
+                log: {
+                    ...streamedLog,
+                    pii_redacted: false,
+                    created_at: "2026-12-12T10:12:13.000001",
+                    is_anomaly: false,
+                    anomaly_score: null,
+                },
+            });
+        });
+
+        expect(await screen.findByText("Streamed failure")).toBeInTheDocument();
+        expect(screen.getByRole("status")).toHaveTextContent("Live");
+    });
 });
