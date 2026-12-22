@@ -2,8 +2,11 @@
 
 import json
 import os
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from app.config import get_settings
 from app.services.llm_reasoning_service import LLMReasoningService
@@ -29,6 +32,233 @@ class ControlledCompletionStream:
 
     def close(self):
         self.closed = True
+
+
+def completion(content):
+    """Build a chat completion response whose single choice carries ``content``."""
+    return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=content))])
+
+
+def batch_response(results):
+    """Serialize a batched outlier validation payload."""
+    return completion(json.dumps({"results": results}))
+
+
+class TestDetectAnomaliesBatch:
+    """Unit tests for structured batched outlier validation."""
+
+    LOGS = [
+        {"message": "Database connection failed", "level": "ERROR", "service": "database"},
+        {"message": "Cache miss ratio high", "level": "WARN", "service": "cache"},
+        {"message": "Request completed", "level": "INFO", "service": "api"},
+    ]
+
+    @staticmethod
+    def result(index, is_anomaly=True, confidence=0.9, reasoning=None):
+        return {
+            "index": index,
+            "is_anomaly": is_anomaly,
+            "confidence": confidence,
+            "reasoning": reasoning or f"Reason for entry {index}",
+        }
+
+    @staticmethod
+    @contextmanager
+    def service_with_client(mock_openai_class, responses):
+        """Yield a service whose client answers each call with the next item in ``contents``."""
+        mock_client = MagicMock()
+        mock_client.chat.completions.create.side_effect = list(responses)
+        mock_openai_class.return_value = mock_client
+        get_settings.cache_clear()
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "test-key"}):
+            yield LLMReasoningService(), mock_client
+
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
+    def test_sends_one_structured_request_for_the_batch(self, mock_openai_class):
+        """All entries go out in a single request with an explicit response schema."""
+        with self.service_with_client(
+            mock_openai_class,
+            [
+                batch_response(
+                    [
+                        self.result(0),
+                        self.result(1, is_anomaly=False, confidence=0.2),
+                        self.result(2),
+                    ]
+                )
+            ],
+        ) as (service, mock_client):
+            results = service.detect_anomalies_batch(
+                self.LOGS, context_logs=[{"level": "INFO", "message": "Normal"}]
+            )
+
+        assert mock_client.chat.completions.create.call_count == 1
+        request = mock_client.chat.completions.create.call_args.kwargs
+        assert request["response_format"] == {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "outlier_validation_batch",
+                "strict": True,
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "results": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "index": {"type": "integer"},
+                                    "is_anomaly": {"type": "boolean"},
+                                    "confidence": {"type": "number"},
+                                    "reasoning": {"type": "string"},
+                                },
+                                "required": ["index", "is_anomaly", "confidence", "reasoning"],
+                                "additionalProperties": False,
+                            },
+                        }
+                    },
+                    "required": ["results"],
+                    "additionalProperties": False,
+                },
+            },
+        }
+        user_prompt = request["messages"][1]["content"]
+        assert "0. [ERROR] database: Database connection failed" in user_prompt
+        assert "1. [WARN] cache: Cache miss ratio high" in user_prompt
+        assert "2. [INFO] api: Request completed" in user_prompt
+        assert "Normal" in user_prompt
+        assert results == [
+            {"is_anomaly": True, "confidence": 0.9, "reasoning": "Reason for entry 0"},
+            {"is_anomaly": False, "confidence": 0.2, "reasoning": "Reason for entry 1"},
+            {"is_anomaly": True, "confidence": 0.9, "reasoning": "Reason for entry 2"},
+        ]
+
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
+    def test_distributes_results_by_index_not_response_order(self, mock_openai_class):
+        """Each result lands on the outlier whose index it echoes."""
+        with self.service_with_client(
+            mock_openai_class, [batch_response([self.result(2), self.result(0), self.result(1)])]
+        ) as (service, mock_client):
+            results = service.detect_anomalies_batch(self.LOGS)
+
+        mock_client.chat.completions.create.assert_called_once()
+        assert [result["reasoning"] for result in results] == [
+            "Reason for entry 0",
+            "Reason for entry 1",
+            "Reason for entry 2",
+        ]
+
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
+    def test_bounds_batch_size(self, mock_openai_class):
+        """Entries beyond the batch size are sent in a follow-up request."""
+        logs = [{"message": f"entry {i}", "level": "ERROR", "service": "api"} for i in range(7)]
+        with self.service_with_client(
+            mock_openai_class,
+            [
+                batch_response(
+                    [self.result(i, reasoning=f"Reason for entry {i}") for i in range(5)]
+                ),
+                batch_response(
+                    [self.result(i, reasoning=f"Reason for entry {i + 5}") for i in range(2)]
+                ),
+            ],
+        ) as (service, mock_client):
+            results = service.detect_anomalies_batch(logs, max_batch_size=5)
+
+        requests = mock_client.chat.completions.create.call_args_list
+        assert len(requests) == 2
+        assert (
+            sum(f"entry {i}\n" in requests[0].kwargs["messages"][1]["content"] for i in range(7))
+            == 5
+        )
+        assert (
+            sum(f"entry {i}\n" in requests[1].kwargs["messages"][1]["content"] for i in range(7))
+            == 2
+        )
+        assert [result["reasoning"] for result in results] == [
+            f"Reason for entry {i}" for i in range(7)
+        ]
+
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
+    def test_partial_response_leaves_missing_entries_unmatched(self, mock_openai_class):
+        """Only the entries absent from a partial response fall back to sequential validation."""
+        with self.service_with_client(
+            mock_openai_class, [batch_response([self.result(0), self.result(2)])]
+        ) as (service, _):
+            results = service.detect_anomalies_batch(self.LOGS)
+
+        assert results[0]["reasoning"] == "Reason for entry 0"
+        assert results[1] is None
+        assert results[2]["reasoning"] == "Reason for entry 2"
+
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
+    def test_out_of_range_index_is_not_matched(self, mock_openai_class):
+        """An entry echoed with an index outside the request cannot be matched safely."""
+        with self.service_with_client(
+            mock_openai_class, [batch_response([self.result(3), self.result(1)])]
+        ) as (service, mock_client):
+            results = service.detect_anomalies_batch(self.LOGS)
+
+        mock_client.chat.completions.create.assert_called_once()
+        assert results == [
+            None,
+            {"is_anomaly": True, "confidence": 0.9, "reasoning": "Reason for entry 1"},
+            None,
+        ]
+
+    @patch("app.services.llm_reasoning_service.LangfuseOpenAI")
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param("Invalid JSON response", id="not-json"),
+            pytest.param(json.dumps({"results": "not a list"}), id="results-not-a-list"),
+            pytest.param(
+                json.dumps(
+                    {
+                        "results": [
+                            {
+                                "index": "0",
+                                "is_anomaly": True,
+                                "confidence": 0.9,
+                                "reasoning": "ok",
+                            },
+                            {
+                                "index": 0,
+                                "is_anomaly": "true",
+                                "confidence": 0.9,
+                                "reasoning": "ok",
+                            },
+                            {
+                                "index": 1,
+                                "is_anomaly": True,
+                                "confidence": "high",
+                                "reasoning": "ok",
+                            },
+                            {"index": 2, "is_anomaly": True, "confidence": 0.9},
+                        ]
+                    }
+                ),
+                id="malformed-items",
+            ),
+        ],
+    )
+    def test_malformed_response_falls_back(self, mock_openai_class, content):
+        """Malformed responses are never distributed; every entry is validated sequentially."""
+        with self.service_with_client(mock_openai_class, [completion(content)]) as (
+            service,
+            mock_client,
+        ):
+            results = service.detect_anomalies_batch(self.LOGS)
+
+        mock_client.chat.completions.create.assert_called_once()
+        assert results == [None, None, None]
+
+    def test_without_client(self):
+        """Batched validation is skipped when no client is configured."""
+        get_settings.cache_clear()
+        with patch.dict(os.environ, {}, clear=True):
+            service = LLMReasoningService()
+            assert service.detect_anomalies_batch(self.LOGS) == [None, None, None]
 
 
 class TestLLMReasoningService:

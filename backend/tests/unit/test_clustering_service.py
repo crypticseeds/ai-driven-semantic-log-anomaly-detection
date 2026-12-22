@@ -372,3 +372,177 @@ class TestClusteringService:
         else:
             mock_get_db.assert_called_once_with()
             mock_db.close.assert_called_once_with()
+
+
+class TestAnalyzeOutliersWithLLM:
+    """Unit tests for batched Tier 2 validation of clustering outliers."""
+
+    @staticmethod
+    def make_log(message):
+        """Build a log entry double."""
+        log = MagicMock()
+        log.id = uuid4()
+        log.message = message
+        log.level = "ERROR"
+        log.service = "api"
+        return log
+
+    @staticmethod
+    def setup_outliers(messages, stored_logs=None):
+        """Build outliers in ``messages`` order; ``stored_logs`` picks which ones have a log row."""
+        logs = []
+        cluster_assignments = {}
+        for message in messages:
+            log_id = uuid4()
+            cluster_assignments[str(log_id)] = -1
+            if message in (stored_logs or messages):
+                log = TestAnalyzeOutliersWithLLM.make_log(message)
+                log.id = log_id
+                logs.append(log)
+        return cluster_assignments, logs
+
+    @staticmethod
+    def setup_db(outlier_logs):
+        """Build a session double for the outlier analysis.
+
+        Returns the session, one AnomalyResult row per outlier in lookup order, and
+        the normal log row the analysis uses as context.
+        """
+        normal_log = TestAnalyzeOutliersWithLLM.make_log("normal")
+        rows = [MagicMock() for _ in outlier_logs]
+        mock_db = MagicMock(spec=Session)
+        mock_query = MagicMock()
+        mock_query.filter.return_value.all.side_effect = [[*outlier_logs], [normal_log]]
+        mock_query.filter.return_value.first.side_effect = rows
+        mock_db.query.return_value = mock_query
+        return mock_db, rows, normal_log
+
+    @staticmethod
+    def setup_service():
+        """Build a clustering service that has no cluster context for root cause analysis."""
+        service = ClusteringService()
+        service.get_cluster_info = MagicMock(return_value=None)
+        return service
+
+    @staticmethod
+    def setup_settings(mock_get_settings):
+        mock_settings = MagicMock()
+        mock_settings.llm_validation_confidence_threshold = 0.6
+        mock_get_settings.return_value = mock_settings
+
+    @staticmethod
+    def validation(reasoning, is_anomaly=True, confidence=0.9):
+        return {"is_anomaly": is_anomaly, "confidence": confidence, "reasoning": reasoning}
+
+    @patch("app.services.clustering_service.llm_reasoning_service")
+    @patch("app.services.clustering_service.get_settings")
+    def test_validates_outliers_in_one_batched_request(self, mock_get_settings, mock_llm):
+        """Outliers share one structured request and each one stores its own result."""
+        self.setup_settings(mock_get_settings)
+        cluster_assignments, logs = self.setup_outliers(["outlier a", "outlier b", "outlier c"])
+        mock_db, rows, normal_log = self.setup_db(logs)
+        mock_llm.detect_anomalies_batch.return_value = [
+            self.validation("reason a"),
+            self.validation("reason b", is_anomaly=False, confidence=0.2),
+            self.validation("reason c", confidence=0.5),
+        ]
+
+        self.setup_service()._analyze_outliers_with_llm(
+            cluster_assignments, mock_db, max_outliers=5
+        )
+
+        mock_llm.detect_anomalies_batch.assert_called_once()
+        batch_request = mock_llm.detect_anomalies_batch.call_args
+        assert [log["message"] for log in batch_request.args[0]] == [
+            "outlier a",
+            "outlier b",
+            "outlier c",
+        ]
+        assert batch_request.kwargs["context_logs"] == [
+            {"level": "ERROR", "message": "normal", "service": "api"}
+        ]
+        mock_llm.detect_anomaly.assert_not_called()
+        assert [row.llm_reasoning for row in rows] == ["reason a", "reason b", "reason c"]
+        mock_db.commit.assert_called_once()
+
+    @patch("app.services.clustering_service.llm_reasoning_service")
+    @patch("app.services.clustering_service.get_settings")
+    def test_matches_batch_results_after_skipping_outliers_without_logs(
+        self, mock_get_settings, mock_llm
+    ):
+        """An outlier with no log row does not shift results onto its neighbours."""
+        self.setup_settings(mock_get_settings)
+        cluster_assignments, logs = self.setup_outliers(
+            ["outlier a", "outlier b", "outlier c"], stored_logs=["outlier a", "outlier c"]
+        )
+        mock_db, rows, _ = self.setup_db(logs)
+        mock_llm.detect_anomalies_batch.return_value = [
+            self.validation("reason a"),
+            self.validation("reason c"),
+        ]
+
+        self.setup_service()._analyze_outliers_with_llm(
+            cluster_assignments, mock_db, max_outliers=5
+        )
+
+        batch_request = mock_llm.detect_anomalies_batch.call_args
+        assert [log["message"] for log in batch_request.args[0]] == ["outlier a", "outlier c"]
+        mock_llm.detect_anomaly.assert_not_called()
+        assert [row.llm_reasoning for row in rows] == ["reason a", "reason c"]
+
+    @patch("app.services.clustering_service.llm_reasoning_service")
+    @patch("app.services.clustering_service.get_settings")
+    def test_falls_back_to_sequential_validation_for_unanswered_outliers(
+        self, mock_get_settings, mock_llm
+    ):
+        """A partial batch response is only replaced for the outliers it did not answer."""
+        self.setup_settings(mock_get_settings)
+        cluster_assignments, logs = self.setup_outliers(["outlier a", "outlier b", "outlier c"])
+        mock_db, rows, _ = self.setup_db(logs)
+        mock_llm.detect_anomalies_batch.return_value = [
+            self.validation("reason a"),
+            None,
+            self.validation("reason c"),
+        ]
+        mock_llm.detect_anomaly.return_value = self.validation("sequential reason b")
+
+        self.setup_service()._analyze_outliers_with_llm(
+            cluster_assignments, mock_db, max_outliers=5
+        )
+
+        mock_llm.detect_anomaly.assert_called_once_with(
+            log_message="outlier b",
+            log_level="ERROR",
+            log_service="api",
+            context_logs=[{"level": "ERROR", "message": "normal", "service": "api"}],
+        )
+        assert [row.llm_reasoning for row in rows] == [
+            "reason a",
+            "sequential reason b",
+            "reason c",
+        ]
+
+    @patch("app.services.clustering_service.llm_reasoning_service")
+    @patch("app.services.clustering_service.get_settings")
+    def test_falls_back_to_sequential_validation_for_an_unmatched_batch(
+        self, mock_get_settings, mock_llm
+    ):
+        """When no batched result can be matched, every outlier is validated sequentially."""
+        self.setup_settings(mock_get_settings)
+        cluster_assignments, logs = self.setup_outliers(["outlier a", "outlier b", "outlier c"])
+        mock_db, rows, _ = self.setup_db(logs)
+        mock_llm.detect_anomalies_batch.return_value = [None, None, None]
+        mock_llm.detect_anomaly.side_effect = lambda log_message, **_: self.validation(
+            f"sequential {log_message}"
+        )
+
+        self.setup_service()._analyze_outliers_with_llm(
+            cluster_assignments, mock_db, max_outliers=5
+        )
+
+        assert mock_llm.detect_anomaly.call_count == 3
+        assert [row.llm_reasoning for row in rows] == [
+            "sequential outlier a",
+            "sequential outlier b",
+            "sequential outlier c",
+        ]
