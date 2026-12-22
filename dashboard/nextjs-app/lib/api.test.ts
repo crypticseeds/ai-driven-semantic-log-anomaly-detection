@@ -2,7 +2,7 @@
  * Tests for API client response transformation
  */
 
-import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 
 // Mock the API module to test the transformation function
 // We need to access the internal transformation function for testing
@@ -108,6 +108,13 @@ describe('API Response Transformation', () => {
         expect(result.total_logs).toBe(43);
         expect(result.volume_data[0].count).toBe(25);
         expect(result.volume_data[0].level_breakdown?.ERROR).toBe(2);
+
+        const [url, options] = vi.mocked(global.fetch).mock.calls[0];
+        const requestUrl = new URL(String(url));
+        expect(requestUrl.pathname).toBe('/api/v1/logs/volume');
+        expect(requestUrl.searchParams.get('hours')).toBe('1');
+        expect(requestUrl.searchParams.get('bucket_minutes')).toBe('5');
+        expect(options?.method ?? 'GET').toBe('GET');
     });
 
     it('should handle backend response with results field', async () => {
@@ -475,5 +482,208 @@ describe('Agent analysis streaming', () => {
         await expect(completion).rejects.toMatchObject({ name: 'AbortError' });
         expect(releaseLock).toHaveBeenCalledOnce();
         expect(vi.mocked(global.fetch).mock.calls[0][1]?.signal).toBe(abortController.signal);
+    });
+});
+
+describe('Dashboard API read and error paths', () => {
+    beforeEach(() => {
+        vi.clearAllMocks();
+        vi.spyOn(console, 'log').mockImplementation(() => {});
+        vi.spyOn(console, 'warn').mockImplementation(() => {});
+        vi.spyOn(console, 'error').mockImplementation(() => {});
+    });
+
+    afterEach(() => {
+        vi.restoreAllMocks();
+    });
+
+    it('returns a single log from getLog', async () => {
+        const logResponse = {
+            id: 'log-1',
+            timestamp: '2024-01-15T10:30:00Z',
+            level: 'ERROR',
+            service: 'database',
+            message: 'Connection refused',
+            metadata: { attempt: 3 },
+            pii_redacted: false,
+            pii_entities_detected: {},
+            created_at: '2024-01-15T10:30:01Z'
+        };
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => logResponse
+        });
+
+        const { api } = await import('./api');
+        const result = await api.getLog('log-1');
+
+        expect(result).toEqual(logResponse);
+        const [url, options] = vi.mocked(global.fetch).mock.calls[0];
+        const requestUrl = new URL(String(url));
+        expect(requestUrl.pathname).toBe('/api/v1/logs/log-1');
+        expect(options?.method ?? 'GET').toBe('GET');
+    });
+
+    it('adds endpoint and log id context to getLog HTTP errors', async () => {
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: false,
+            status: 404,
+            statusText: 'Not Found',
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ detail: 'Log entry not found' })
+        });
+
+        const { api } = await import('./api');
+        const error = await api.getLog('missing-log').catch(caught => caught);
+
+        expect(error).toMatchObject({
+            name: 'APIError',
+            status: 404,
+            statusText: 'Not Found'
+        });
+        expect(error.data).toMatchObject({
+            detail: 'Log entry not found',
+            endpoint: '/logs/missing-log',
+            logId: 'missing-log'
+        });
+    });
+
+    it('reports malformed JSON from getLog', async () => {
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => {
+                throw new SyntaxError('Unexpected token < in JSON');
+            }
+        });
+
+        const { api } = await import('./api');
+
+        await expect(api.getLog('log-1')).rejects.toThrow(
+            'Network error: Unexpected token < in JSON'
+        );
+    });
+
+    it('adds endpoint and query context to getLogVolume HTTP errors without retrying 4xx', async () => {
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: false,
+            status: 404,
+            statusText: 'Not Found',
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ detail: 'Volume endpoint not found' })
+        });
+
+        const { api } = await import('./api');
+        const error = await api.getLogVolume({ hours: 2, level: 'ERROR' }).catch(caught => caught);
+
+        expect(error).toMatchObject({
+            name: 'APIError',
+            status: 404,
+            statusText: 'Not Found'
+        });
+        expect(error.data).toMatchObject({
+            detail: 'Volume endpoint not found',
+            endpoint: '/logs/volume',
+            params: { hours: '2', level: 'ERROR' },
+            suggestion: 'The volume endpoint may not be available. Check if the backend is running.'
+        });
+        expect(vi.mocked(global.fetch)).toHaveBeenCalledOnce();
+    });
+
+    it('rejects a null payload from getLogVolume after retries', async () => {
+        vi.useFakeTimers();
+        try {
+            global.fetch = vi.fn().mockResolvedValue({
+                ok: true,
+                status: 200,
+                statusText: 'OK',
+                headers: new Headers({ 'content-type': 'application/json' }),
+                json: async () => null
+            });
+
+            const { api } = await import('./api');
+            const rejection = api.getLogVolume({ hours: 1 }).catch(caught => caught);
+
+            await vi.advanceTimersByTimeAsync(3000);
+            const error = await rejection;
+
+            expect(error).toBeInstanceOf(Error);
+            expect(error.message).toContain('Received null or undefined response from server');
+            expect(vi.mocked(global.fetch)).toHaveBeenCalledTimes(3);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('returns the analysis response from analyzeAnomaly', async () => {
+        const analysisResponse = {
+            log_id: 'log-1',
+            analysis: 'Database connection failures correlate with pool exhaustion.',
+            root_cause: 'Connection pool exhausted',
+            confidence: 0.92,
+            recommended_actions: ['Increase connection pool size']
+        };
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => analysisResponse
+        });
+
+        const { api } = await import('./api');
+        const result = await api.analyzeAnomaly('log-1');
+
+        expect(result).toEqual(analysisResponse);
+        const [url, options] = vi.mocked(global.fetch).mock.calls[0];
+        const requestUrl = new URL(String(url));
+        expect(requestUrl.pathname).toBe('/api/v1/agent/analyze-anomaly/log-1');
+        expect(options?.method).toBe('POST');
+    });
+
+    it('throws APIError with response details for analyzeAnomaly HTTP errors', async () => {
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: false,
+            status: 503,
+            statusText: 'Service Unavailable',
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ detail: 'Analysis service unavailable' })
+        });
+
+        const { api } = await import('./api');
+        const error = await api.analyzeAnomaly('log-1').catch(caught => caught);
+
+        expect(error).toMatchObject({
+            name: 'APIError',
+            status: 503,
+            statusText: 'Service Unavailable'
+        });
+        expect(error.data).toMatchObject({
+            detail: 'Analysis service unavailable',
+            endpoint: '/agent/analyze-anomaly/log-1'
+        });
+    });
+
+    it('reports malformed JSON from analyzeAnomaly', async () => {
+        global.fetch = vi.fn().mockResolvedValue({
+            ok: true,
+            status: 200,
+            statusText: 'OK',
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => {
+                throw new SyntaxError('Unexpected end of JSON input');
+            }
+        });
+
+        const { api } = await import('./api');
+
+        await expect(api.analyzeAnomaly('log-1')).rejects.toThrow(
+            'Network error: Unexpected end of JSON input'
+        );
     });
 });
