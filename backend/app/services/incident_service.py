@@ -98,7 +98,10 @@ def record_status_change(incident: Incident, status: IncidentStatus) -> None:
     """Move an incident to a lifecycle status and append the change to its audit trail.
 
     The caller owns the transaction and commits; nothing is committed here.
+    A request for the status the incident already has records no change.
     """
+    if incident.status == status.value:
+        return
     incident.status = status.value
     incident.status_events.append(IncidentStatusEvent(status=status.value))
 

@@ -762,6 +762,21 @@ class TestIncidentApi:
         client.patch(f"/api/v1/incidents/{incident_id}", json={"status": "detected"})
         assert len(client.get(f"/api/v1/incidents/{incident_id}").json()["status_history"]) == 2
 
+    def test_repeated_same_status_patch_records_one_event(self, db):
+        incident_id = (
+            db.query(Incident).filter(Incident.service == "payments-api").one().incident_id
+        )
+        patch = {"status": "acknowledged"}
+
+        assert client.patch(f"/api/v1/incidents/{incident_id}", json=patch).status_code == 200
+        # A retried request for the status the incident already has is not a change
+        repeated = client.patch(f"/api/v1/incidents/{incident_id}", json=patch)
+
+        assert repeated.status_code == 200
+        assert repeated.json()["status"] == "acknowledged"
+        history = client.get(f"/api/v1/incidents/{incident_id}").json()["status_history"]
+        assert [event["status"] for event in history] == ["acknowledged"]
+
     def test_get_detail_includes_llm_reasoning(self, db):
         explained = _log(db, service="orders-api")
         _flag(db, explained, reasoning="Timeouts repeat beyond the usual error rate")
