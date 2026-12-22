@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app.config import get_settings
 from app.db.postgres import AnomalyResult, ClusteringMetadata, LogEntry
 from app.db.session import get_db
+from app.services.incident_service import incident_service
 from app.services.llm_reasoning_service import llm_reasoning_service
 from app.services.qdrant_service import qdrant_service
 
@@ -221,6 +222,7 @@ class ClusteringService:
         """
         try:
             stored_count = 0
+            outlier_ids: list[UUID] = []
             for log_id_str, cluster_id in cluster_assignments.items():
                 try:
                     log_id = UUID(log_id_str)
@@ -246,9 +248,16 @@ class ClusteringService:
                         db.add(anomaly_result)
 
                     stored_count += 1
+                    if cluster_id == -1:
+                        outlier_ids.append(log_id)
                 except ValueError:
                     logger.warning(f"Invalid UUID format: {log_id_str}")
                     continue
+
+            try:
+                incident_service.generate_incidents(outlier_ids, db)
+            except Exception as e:
+                logger.warning(f"Incident generation failed: {e}")
 
             db.commit()
             logger.info(f"Stored {stored_count} cluster assignments in database")

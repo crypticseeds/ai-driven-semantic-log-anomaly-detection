@@ -52,3 +52,27 @@ class ClusteringMetadata(Base):
     representative_logs = Column(JSON, nullable=True)  # Sample log IDs
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+
+
+class Incident(Base):
+    """Operational incident raised from anomaly detection output.
+
+    One open (non-resolved) incident per service; detections for the same
+    service merge into it, resolved incidents are never reopened.
+    """
+
+    __tablename__ = "incidents"
+
+    incident_id = Column(String(64), primary_key=True)  # inc-YYYY-MM-DD-xxxxxxxx
+    service = Column(String(100), nullable=False, index=True)
+    severity = Column(String(10), nullable=False, index=True)  # LOW, MEDIUM, HIGH, CRITICAL
+    status = Column(String(20), nullable=False, default="detected", index=True)
+    confidence = Column(Float, nullable=False, default=0.0)  # Highest detector confidence
+    log_level = Column(String(20), nullable=False)  # Highest level among source logs
+    anomaly_sources = Column(JSON, nullable=False)  # Detection methods that flagged it
+    source_log_ids = Column(JSON, nullable=False)  # UUIDs of the logs behind the incident
+    impact = Column(Text, nullable=False)  # Plain-language operational impact
+    recommended_actions = Column(JSON, nullable=False)
+    detected_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+    updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)

@@ -15,6 +15,7 @@ from app.db.postgres import AnomalyResult, LogEntry
 from app.db.session import get_db
 from app.models.log import ProcessedLogEntry
 from app.services.embedding_service import BudgetExceededError, embedding_service
+from app.services.incident_service import incident_service
 
 logger = logging.getLogger(__name__)
 
@@ -340,6 +341,9 @@ class StorageService:
                     logger.info(f"LLM validated anomaly for log_id: {log_id}")
                 else:
                     logger.info(f"LLM did not confirm anomaly for log_id: {log_id}")
+
+            # Reflect the LLM validation on the incident (source + validated status)
+            incident_service.generate_incidents([log_id], db)
 
         except Exception as e:
             logger.warning(f"LLM validation failed for log_id {log_id}: {e}")

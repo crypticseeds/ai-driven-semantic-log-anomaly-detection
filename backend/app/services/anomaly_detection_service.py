@@ -12,6 +12,7 @@ from app.config import get_settings
 from app.db.postgres import AnomalyResult, LogEntry
 from app.db.session import get_db
 from app.services.embedding_service import embedding_service
+from app.services.incident_service import incident_service
 from app.services.qdrant_service import qdrant_service
 
 logger = logging.getLogger(__name__)
@@ -46,6 +47,13 @@ class AnomalyDetectionService:
         self.settings = get_settings()
         self.qdrant_service = qdrant_service
         self.embedding_service = embedding_service
+
+    def _generate_incidents(self, db: Session, anomalies: list[dict[str, Any]]) -> None:
+        """Raise incidents for flagged logs. A failure must not undo detection."""
+        try:
+            incident_service.generate_incidents([UUID(a["log_id"]) for a in anomalies], db)
+        except Exception as e:
+            logger.warning(f"Incident generation failed: {e}")
 
     def detect_with_isolation_forest(
         self,
@@ -158,6 +166,7 @@ class AnomalyDetectionService:
                         }
                     )
 
+            self._generate_incidents(db, anomalies)
             db.commit()
             logger.info(
                 f"IsolationForest detected {len(anomalies)} anomalies out of {len(log_ids)} logs"
@@ -281,6 +290,7 @@ class AnomalyDetectionService:
                         }
                     )
 
+            self._generate_incidents(db, anomalies)
             db.commit()
             logger.info(f"Z-score method detected {len(anomalies)} anomalies")
 
@@ -413,6 +423,7 @@ class AnomalyDetectionService:
                         }
                     )
 
+            self._generate_incidents(db, anomalies)
             db.commit()
             logger.info(f"IQR method detected {len(anomalies)} anomalies")
 
@@ -599,6 +610,8 @@ class AnomalyDetectionService:
                 )
                 db.add(anomaly_result)
 
+            if is_anomaly:
+                self._generate_incidents(db, [{"log_id": str(log_id)}])
             db.commit()
 
             return {
