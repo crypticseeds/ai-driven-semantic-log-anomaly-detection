@@ -9,6 +9,7 @@ import { cn } from "@/lib/utils";
 
 const pageTitles: Record<string, string> = {
     logs: "Logs",
+    incidents: "Incidents",
     anomalies: "Anomalies",
     clustering: "Clusters",
     search: "Search",

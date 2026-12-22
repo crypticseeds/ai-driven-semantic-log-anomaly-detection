@@ -8,12 +8,15 @@ import {
     List,
     Settings,
     ShieldAlert,
-    Search
+    Search,
+    Siren
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { IncidentCountBadge } from "./incident-count-badge";
 
 const navigation = [
     { name: "Logs", href: "/logs", icon: List },
+    { name: "Incidents", href: "/incidents", icon: Siren },
     { name: "Anomalies", href: "/anomalies", icon: ShieldAlert },
     { name: "Clusters", href: "/clustering", icon: BarChart3 },
     { name: "Search", href: "/search", icon: Search },
@@ -56,6 +59,7 @@ export function Sidebar() {
                                     isActive && "scale-110"
                                 )} />
                                 <span className="hidden md:block">{item.name}</span>
+                                {item.name === "Incidents" && <IncidentCountBadge />}
                                 {isActive && (
                                     <span className="absolute left-0 top-1/2 -translate-y-1/2 w-1 h-6 bg-primary rounded-r-full" />
                                 )}

@@ -6,6 +6,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.db.postgres import AnomalyResult, Incident, LogEntry
@@ -16,10 +17,15 @@ from app.models.incident import (
     IncidentSeverity,
     IncidentSourceLog,
     IncidentStatus,
+    IncidentStatusEvent,
     IncidentStatusUpdate,
 )
 from app.observability.metrics import http_requests_total
-from app.services.incident_service import ACTIVITY_ORDER, build_recommended_actions
+from app.services.incident_service import (
+    ACTIVITY_ORDER,
+    build_recommended_actions,
+    record_status_change,
+)
 
 router = APIRouter(prefix="/api/v1/incidents", tags=["incidents"])
 
@@ -82,6 +88,25 @@ async def list_incidents(
     )
 
 
+@router.get("/summary")
+async def incident_summary(db: Session = Depends(get_db)) -> JSONResponse:
+    """Count open (unresolved) incidents by status and severity."""
+    open_incidents = Incident.status != IncidentStatus.RESOLVED.value
+
+    def counts(column):
+        return dict(db.query(column, func.count()).filter(open_incidents).group_by(column).all())
+
+    http_requests_total.labels(method="GET", endpoint="/api/v1/incidents/summary", status=200).inc()
+    by_status = counts(Incident.status)
+    return JSONResponse(
+        content={
+            "open": sum(by_status.values()),
+            "by_status": by_status,
+            "by_severity": counts(Incident.severity),
+        }
+    )
+
+
 @router.get("/{incident_id}")
 async def get_incident(
     incident_id: str,
@@ -97,7 +122,12 @@ async def get_incident(
 
     response = IncidentResponse.model_validate(row)
     logs = (
-        db.query(LogEntry, AnomalyResult.anomaly_score, AnomalyResult.detection_method)
+        db.query(
+            LogEntry,
+            AnomalyResult.anomaly_score,
+            AnomalyResult.detection_method,
+            AnomalyResult.llm_reasoning,
+        )
         .join(AnomalyResult, AnomalyResult.log_entry_id == LogEntry.id)
         .filter(LogEntry.id.in_([UUID(log_id) for log_id in row.source_log_ids]))
         .order_by(LogEntry.timestamp.desc())
@@ -112,8 +142,12 @@ async def get_incident(
             message=log.message,
             anomaly_score=score,
             detection_method=method,
+            llm_reasoning=reasoning,
         )
-        for log, score, method in logs
+        for log, score, method, reasoning in logs
+    ]
+    response.status_history = [
+        IncidentStatusEvent.model_validate(event) for event in row.status_events
     ]
 
     http_requests_total.labels(
@@ -147,7 +181,7 @@ async def update_incident_status(
             detail=f"Cannot move incident from '{row.status}' back to '{update.status.value}'",
         )
 
-    row.status = update.status.value
+    record_status_change(row, update.status)
     row.recommended_actions = build_recommended_actions(row)
     db.commit()
 
