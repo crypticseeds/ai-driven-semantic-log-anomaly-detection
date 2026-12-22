@@ -20,6 +20,8 @@ interface UseLiveLogFeedOptions {
 
 interface FeedState {
     lastSequence: number | null;
+    /** Feed that numbered `lastSequence`; each backend process has its own. */
+    epoch: string | null;
     retries: number;
     paused: boolean;
     stopped: boolean;
@@ -55,6 +57,7 @@ export function useLiveLogFeed({ onLogs, onReset }: UseLiveLogFeedOptions) {
     onResetRef.current = onReset;
     const state = useRef<FeedState>({
         lastSequence: null,
+        epoch: null,
         retries: 0,
         paused: false,
         stopped: false,
@@ -67,6 +70,7 @@ export function useLiveLogFeed({ onLogs, onReset }: UseLiveLogFeedOptions) {
         const current = state.current;
         if (message.type === "reset") {
             current.lastSequence = message.sequence;
+            current.epoch = typeof message.epoch === "string" ? message.epoch : null;
             onResetRef.current();
             return;
         }
@@ -85,9 +89,34 @@ export function useLiveLogFeed({ onLogs, onReset }: UseLiveLogFeedOptions) {
     const connect = useCallback(() => {
         const current = state.current;
         const url = `${API_BASE_URL.replace(/^http/, "ws")}/api/v1/logs/live`;
-        const resumeFrom = current.lastSequence;
-        const socket = new WebSocket(resumeFrom === null ? url : `${url}?last_sequence=${resumeFrom}`);
+        const { lastSequence, epoch } = current;
+        // A sequence only means something to the feed that numbered it; after a
+        // backend restart it names a different event, so the backend reloads us.
+        const resume =
+            lastSequence !== null && epoch !== null
+                ? `?last_sequence=${lastSequence}&last_epoch=${epoch}`
+                : "";
+        const retry = () => {
+            const retries = current.retries;
+            if (retries >= MAX_RETRIES) {
+                current.paused = true;
+                setStatus("paused");
+                return;
+            }
+            current.retries = retries + 1;
+            setStatus("retrying");
+            current.timer = setTimeout(connect, Math.min(1000 * 2 ** retries, MAX_RETRY_DELAY_MS));
+        };
         let openedAt: number | null = null;
+        let socket: WebSocket;
+        try {
+            socket = new WebSocket(url + resume);
+        } catch {
+            // The browser refused to create the socket, which is as good as a
+            // connection that dropped.
+            retry();
+            return;
+        }
         current.socket = socket;
         current.paused = false;
         socket.onopen = () => {
@@ -104,15 +133,8 @@ export function useLiveLogFeed({ onLogs, onReset }: UseLiveLogFeedOptions) {
         socket.onclose = () => {
             if (current.stopped || current.socket !== socket) return;
             const stayedUp = openedAt !== null && Date.now() - openedAt >= STABLE_CONNECTION_MS;
-            const retries = stayedUp ? 0 : current.retries;
-            if (retries >= MAX_RETRIES) {
-                current.paused = true;
-                setStatus("paused");
-                return;
-            }
-            current.retries = retries + 1;
-            setStatus("retrying");
-            current.timer = setTimeout(connect, Math.min(1000 * 2 ** retries, MAX_RETRY_DELAY_MS));
+            if (stayedUp) current.retries = 0;
+            retry();
         };
     }, [receive]);
 

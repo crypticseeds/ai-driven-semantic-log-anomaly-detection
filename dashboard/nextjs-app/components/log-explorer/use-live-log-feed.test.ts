@@ -105,7 +105,7 @@ describe("useLiveLogFeed", () => {
     it("reconnects with the last rendered sequence and growing delays", async () => {
         const { hook } = await renderLiveFeed();
         const first = openConnection();
-        first.receive({ type: "reset", sequence: 41 });
+        first.receive({ type: "reset", sequence: 41, epoch: "process-a" });
         first.receive(logEvent(42, "rendered"));
 
         act(() => first.close());
@@ -115,7 +115,7 @@ describe("useLiveLogFeed", () => {
         await vi.advanceTimersByTimeAsync(1000);
         expect(FakeWebSocket.instances).toHaveLength(2);
         expect(FakeWebSocket.instances[1].url).toBe(
-            `${API_BASE_URL.replace(/^http/, "ws")}/api/v1/logs/live?last_sequence=42`,
+            `${API_BASE_URL.replace(/^http/, "ws")}/api/v1/logs/live?last_sequence=42&last_epoch=process-a`,
         );
 
         openConnection(1);
@@ -125,6 +125,83 @@ describe("useLiveLogFeed", () => {
         await vi.advanceTimersByTimeAsync(1);
         expect(FakeWebSocket.instances).toHaveLength(3);
         expect(hook.result.current.status).toBe("retrying");
+        hook.unmount();
+    });
+
+    it("tells the backend which feed numbered its sequence and reloads after a restart", async () => {
+        const { hook, onLogs, onReset } = await renderLiveFeed();
+        const first = openConnection();
+        first.receive({ type: "reset", sequence: 41, epoch: "process-a" });
+        first.receive(logEvent(42, "rendered"));
+
+        // The backend restarts while disconnected. Its new process numbers its
+        // own events from 1 again, so its sequence 43 is not the next one here.
+        act(() => first.close());
+        await vi.advanceTimersByTimeAsync(1000);
+        const second = openConnection(1);
+        second.receive({ type: "reset", sequence: 7, epoch: "process-b" });
+        second.receive(logEvent(8, "after restart"));
+
+        expect(onReset).toHaveBeenCalledTimes(2);
+        expect(onLogs).toHaveBeenCalledTimes(2);
+        expect(onLogs).toHaveBeenLastCalledWith([expect.objectContaining({ message: "after restart" })]);
+
+        // Later reconnects name the new feed (the second retry waits 2s).
+        act(() => second.close());
+        await vi.advanceTimersByTimeAsync(2000);
+        expect(FakeWebSocket.instances[2].url).toBe(
+            `${API_BASE_URL.replace(/^http/, "ws")}/api/v1/logs/live?last_sequence=8&last_epoch=process-b`,
+        );
+        hook.unmount();
+    });
+
+    it("retries within the same bounds when the browser refuses to create the socket", async () => {
+        // Some browsers throw synchronously, for example on a malformed URL.
+        const construct = vi.fn(function refused() {
+            throw new Error("WebSocket construction failed");
+        });
+        vi.stubGlobal("WebSocket", construct);
+        const { hook } = await renderLiveFeed();
+
+        expect(construct).toHaveBeenCalledTimes(1);
+        expect(hook.result.current.status).toBe("retrying");
+
+        for (let attempt = 0; attempt < 5; attempt += 1) {
+            await vi.advanceTimersByTimeAsync(60_000);
+        }
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+
+        expect(construct).toHaveBeenCalledTimes(6);
+        expect(hook.result.current.status).toBe("paused");
+
+        act(() => hook.result.current.resume());
+        expect(construct).toHaveBeenCalledTimes(7);
+        expect(hook.result.current.status).toBe("retrying");
+        hook.unmount();
+    });
+
+    it("goes live when the socket can be created on a later attempt", async () => {
+        class RefusingFirstWebSocket extends FakeWebSocket {
+            static refused = false;
+
+            constructor(url: string) {
+                if (!RefusingFirstWebSocket.refused) {
+                    RefusingFirstWebSocket.refused = true;
+                    throw new Error("WebSocket construction failed");
+                }
+                super(url);
+            }
+        }
+        vi.stubGlobal("WebSocket", RefusingFirstWebSocket);
+        const { hook } = await renderLiveFeed();
+
+        expect(hook.result.current.status).toBe("retrying");
+        expect(FakeWebSocket.instances).toHaveLength(0);
+
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(FakeWebSocket.instances).toHaveLength(1);
+        openConnection();
+        expect(hook.result.current.status).toBe("live");
         hook.unmount();
     });
 
