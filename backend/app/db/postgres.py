@@ -3,8 +3,21 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, Float, Index, Integer, String, Text, text
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    Column,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    text,
+)
 from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy.orm import relationship
 
 from app.db.session import Base
 
@@ -90,3 +103,18 @@ class Incident(Base):
     last_detected_at = Column(DateTime, default=datetime.utcnow, nullable=False, index=True)
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow, nullable=False)
+    # Lifecycle transitions, oldest first
+    status_events = relationship("IncidentStatusEvent", order_by="IncidentStatusEvent.changed_at")
+
+
+class IncidentStatusEvent(Base):
+    """One lifecycle transition of an incident, kept as its audit trail."""
+
+    __tablename__ = "incident_status_events"
+
+    id = Column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    incident_id = Column(
+        String(64), ForeignKey("incidents.incident_id"), nullable=False, index=True
+    )
+    status = Column(String(20), nullable=False)
+    changed_at = Column(DateTime, default=datetime.utcnow, nullable=False)

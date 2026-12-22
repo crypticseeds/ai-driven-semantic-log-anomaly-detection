@@ -377,6 +377,72 @@ export interface LogEntry {
     pii_entities_detected?: Record<string, number>;
 }
 
+// Incident Types
+export type IncidentSeverity = 'LOW' | 'MEDIUM' | 'HIGH' | 'CRITICAL';
+
+/** Incident lifecycle, in lifecycle order: incidents only move forward */
+export type IncidentStatus = 'detected' | 'validated' | 'acknowledged' | 'investigating' | 'resolved';
+
+export interface IncidentSourceLog {
+    id: string;
+    timestamp: string;
+    level: string;
+    service: string;
+    message: string;
+    anomaly_score?: number | null;
+    detection_method?: string | null;
+    llm_reasoning?: string | null;
+}
+
+export interface IncidentStatusEvent {
+    status: IncidentStatus;
+    changed_at: string;
+}
+
+export interface Incident {
+    incident_id: string;
+    service: string;
+    severity: IncidentSeverity;
+    confidence: number;
+    anomaly_sources: string[];
+    detected_at: string;
+    last_detected_at: string;
+    status: IncidentStatus;
+    impact: string;
+    recommended_actions: string[];
+    log_level: string;
+    source_log_ids: string[];
+    source_logs: IncidentSourceLog[];
+    status_history: IncidentStatusEvent[];
+    created_at: string;
+    updated_at: string;
+}
+
+export interface IncidentListParams {
+    status?: IncidentStatus;
+    severity?: IncidentSeverity;
+    service?: string;
+    start_time?: string;
+    end_time?: string;
+    limit?: number;
+    offset?: number;
+}
+
+export interface IncidentListResponse {
+    incidents: Incident[];
+    total: number;
+    limit: number;
+    offset: number;
+    has_more?: boolean;
+}
+
+/** Open (unresolved) incidents counted by lifecycle status and by severity */
+export interface IncidentSummary {
+    open: number;
+    by_status: Partial<Record<IncidentStatus, number>>;
+    by_severity: Partial<Record<IncidentSeverity, number>>;
+}
+
 export type AgentAnalysisStreamEvent =
     | { type: 'status'; message: string }
     | { type: 'token'; content: string }
@@ -1099,6 +1165,33 @@ export const api = {
                 throw error;
             }
         });
+    },
+
+    // Incidents
+    async getIncidents(params: IncidentListParams = {}): Promise<IncidentListResponse> {
+        const queryParams = new URLSearchParams();
+        Object.entries(params).forEach(([key, value]) => {
+            if (value !== undefined && value !== null) {
+                queryParams.append(key, String(value));
+            }
+        });
+
+        return fetchAPI<IncidentListResponse>(`/incidents?${queryParams.toString()}`);
+    },
+
+    async getIncident(incidentId: string): Promise<Incident> {
+        return fetchAPI<Incident>(`/incidents/${incidentId}`);
+    },
+
+    async updateIncidentStatus(incidentId: string, status: IncidentStatus): Promise<Incident> {
+        return fetchAPI<Incident>(`/incidents/${incidentId}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ status }),
+        });
+    },
+
+    async getIncidentSummary(): Promise<IncidentSummary> {
+        return fetchAPI<IncidentSummary>('/incidents/summary');
     },
 };
 

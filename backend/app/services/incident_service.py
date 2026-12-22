@@ -8,7 +8,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import get_settings
-from app.db.postgres import AnomalyResult, Incident, LogEntry
+from app.db.postgres import AnomalyResult, Incident, IncidentStatusEvent, LogEntry
 from app.models.incident import IncidentSeverity, IncidentStatus, classify_severity
 
 logger = logging.getLogger(__name__)
@@ -92,6 +92,15 @@ def build_recommended_actions(incident: Incident) -> list[str]:
 def new_incident_id() -> str:
     """Generate a readable, unique incident ID (inc-YYYY-MM-DD-xxxxxxxx)."""
     return f"inc-{datetime.utcnow():%Y-%m-%d}-{uuid4().hex[:8]}"
+
+
+def record_status_change(incident: Incident, status: IncidentStatus) -> None:
+    """Move an incident to a lifecycle status and append the change to its audit trail.
+
+    The caller owns the transaction and commits; nothing is committed here.
+    """
+    incident.status = status.value
+    incident.status_events.append(IncidentStatusEvent(status=status.value))
 
 
 class IncidentService:
@@ -275,7 +284,7 @@ class IncidentService:
             incident.status == IncidentStatus.DETECTED.value
             and LLM_VALIDATION_SOURCE in incident.anomaly_sources
         ):
-            incident.status = IncidentStatus.VALIDATED.value
+            record_status_change(incident, IncidentStatus.VALIDATED)
         incident.last_detected_at = now
         incident.severity = classify_severity(
             incident.confidence, incident.log_level, len(incident.anomaly_sources)

@@ -14,7 +14,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from app.config import Settings
-from app.db.postgres import AnomalyResult, Incident, LogEntry
+from app.db.postgres import AnomalyResult, Incident, IncidentStatusEvent, LogEntry
 from app.db.session import Base, get_db
 from app.main import app
 from app.models.incident import IncidentSeverity, IncidentStatus, classify_severity
@@ -199,6 +199,17 @@ class TestIncidentGeneration:
         assert incidents == [stored]
         assert stored.status == IncidentStatus.VALIDATED.value
         assert stored.anomaly_sources == ["isolation_forest", "llm_validation"]
+        # The automatic transition is part of the incident's audit trail
+        event = db.query(IncidentStatusEvent).one()
+        assert (event.incident_id, event.status) == (stored.incident_id, "validated")
+
+    def test_detection_alone_records_no_status_change(self, db):
+        entry = _log(db)
+        _flag(db, entry)
+
+        _generate(db, [entry.id])
+
+        assert db.query(IncidentStatusEvent).count() == 0
 
     def test_new_detections_merge_into_open_incident_of_same_service(self, db):
         first = _log(db)
@@ -735,3 +746,59 @@ class TestIncidentApi:
             ).status_code
             == 404
         )
+
+    def test_patch_keeps_an_audit_trail(self, db):
+        incident_id = (
+            db.query(Incident).filter(Incident.service == "payments-api").one().incident_id
+        )
+
+        for status in ("acknowledged", "investigating"):
+            client.patch(f"/api/v1/incidents/{incident_id}", json={"status": status})
+
+        history = client.get(f"/api/v1/incidents/{incident_id}").json()["status_history"]
+        assert [event["status"] for event in history] == ["acknowledged", "investigating"]
+
+        # A refused backward move leaves no trace
+        client.patch(f"/api/v1/incidents/{incident_id}", json={"status": "detected"})
+        assert len(client.get(f"/api/v1/incidents/{incident_id}").json()["status_history"]) == 2
+
+    def test_get_detail_includes_llm_reasoning(self, db):
+        explained = _log(db, service="orders-api")
+        _flag(db, explained, reasoning="Timeouts repeat beyond the usual error rate")
+        incident_service.generate_incidents([explained.id], db)
+        db.commit()
+        explained_id = db.query(Incident).filter(Incident.service == "orders-api").one().incident_id
+        quiet_id = db.query(Incident).filter(Incident.service == "payments-api").one().incident_id
+
+        explained_log = client.get(f"/api/v1/incidents/{explained_id}").json()["source_logs"][0]
+        assert explained_log["llm_reasoning"] == "Timeouts repeat beyond the usual error rate"
+
+        quiet_log = client.get(f"/api/v1/incidents/{quiet_id}").json()["source_logs"][0]
+        assert quiet_log["llm_reasoning"] is None
+
+    def test_summary_counts_open_incidents(self):
+        def summary():
+            return client.get("/api/v1/incidents/summary").json()
+
+        assert summary() == {
+            "open": 2,
+            "by_status": {"detected": 2},
+            "by_severity": {"CRITICAL": 1, "MEDIUM": 1},
+        }
+
+        payments = client.get("/api/v1/incidents").json()["incidents"][0]
+        client.patch(
+            f"/api/v1/incidents/{payments['incident_id']}", json={"status": "acknowledged"}
+        )
+        assert summary() == {
+            "open": 2,
+            "by_status": {"detected": 1, "acknowledged": 1},
+            "by_severity": {"CRITICAL": 1, "MEDIUM": 1},
+        }
+
+        client.patch(f"/api/v1/incidents/{payments['incident_id']}", json={"status": "resolved"})
+        assert summary() == {
+            "open": 1,
+            "by_status": {"detected": 1},
+            "by_severity": {"MEDIUM": 1},
+        }

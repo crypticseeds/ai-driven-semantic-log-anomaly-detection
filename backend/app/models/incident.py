@@ -71,6 +71,15 @@ class IncidentStatusUpdate(BaseModel):
     status: IncidentStatus
 
 
+class IncidentStatusEvent(BaseModel):
+    """A recorded lifecycle transition of an incident."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    status: IncidentStatus
+    changed_at: datetime
+
+
 class IncidentSourceLog(BaseModel):
     """A source log linked to an incident."""
 
@@ -83,6 +92,7 @@ class IncidentSourceLog(BaseModel):
     message: str
     anomaly_score: float | None = None
     detection_method: str | None = None
+    llm_reasoning: str | None = None
 
     @field_validator("id", mode="before")
     @classmethod
@@ -109,5 +119,6 @@ class IncidentResponse(BaseModel):
     log_level: str
     source_log_ids: list[str] = Field(default_factory=list)
     source_logs: list[IncidentSourceLog] = Field(default_factory=list)
+    status_history: list[IncidentStatusEvent] = Field(default_factory=list)
     created_at: datetime
     updated_at: datetime
