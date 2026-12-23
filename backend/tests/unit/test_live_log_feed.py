@@ -58,7 +58,7 @@ class TestLiveLogFeed:
     async def test_first_subscription_requests_a_snapshot_reload(self, feed):
         subscription = feed.subscribe(None)
 
-        assert subscription.backlog == [{"type": "reset", "sequence": 0}]
+        assert subscription.backlog == [{"type": "reset", "sequence": 0, "epoch": feed.epoch}]
 
     async def test_publish_delivers_ingested_logs_to_every_subscriber_in_order(self, feed):
         first = feed.subscribe(None)
@@ -101,15 +101,25 @@ class TestLiveLogFeed:
         delivered = sequences(subscription)[-1]
         feed.unsubscribe(subscription)
 
-        # Reconnectors pass the last sequence they rendered.
-        replay = feed.subscribe(delivered)
+        # Reconnectors pass the last sequence they rendered, from this process.
+        replay = feed.subscribe(delivered, feed.epoch)
         assert replay.backlog == []
 
-        older = feed.subscribe(delivered - 1)
+        older = feed.subscribe(delivered - 1, feed.epoch)
         assert [event["sequence"] for event in older.backlog] == [delivered]
 
         await publish(feed)
         assert sequences(older) == [delivered + 1]
+
+    async def test_resubscribe_without_a_known_epoch_requests_a_reload(self, feed):
+        await publish(feed)
+
+        # The client cannot say which process numbered its events, so they
+        # cannot be compared with this feed's history.
+        assert feed.subscribe(1).backlog == [{"type": "reset", "sequence": 1, "epoch": feed.epoch}]
+        assert feed.subscribe(1, "another-process").backlog == [
+            {"type": "reset", "sequence": 1, "epoch": feed.epoch}
+        ]
 
     async def test_resubscribe_beyond_retained_history_requests_a_reload(self, feed):
         feed = LiveLogFeed(history_size=2)
@@ -118,22 +128,29 @@ class TestLiveLogFeed:
             await publish(feed)
         feed.unsubscribe(subscription)
 
-        stale = feed.subscribe(1)
-        assert stale.backlog == [{"type": "reset", "sequence": 4}]
+        stale = feed.subscribe(1, feed.epoch)
+        assert stale.backlog == [{"type": "reset", "sequence": 4, "epoch": feed.epoch}]
 
-        edge = feed.subscribe(2)
+        edge = feed.subscribe(2, feed.epoch)
         assert [event["sequence"] for event in edge.backlog] == [3, 4]
 
-    async def test_resubscribe_after_a_server_restart_requests_a_reload(self, feed):
+    async def test_reconnect_after_a_server_restart_requests_a_reload(self, feed):
         await publish(feed)
         await publish(feed)
+        rendered = feed.last_sequence
 
-        # The client kept a sequence from before the restart, so it is ahead of the feed.
-        restarted = feed.subscribe(900)
-        assert restarted.backlog == [{"type": "reset", "sequence": 2}]
+        # A restarted backend numbers its own events from 1 again, so the
+        # client's sequence 2 there names an event it has never seen.
+        restarted = LiveLogFeed()
+        for _ in range(3):
+            await publish(restarted)
+        assert restarted.epoch != feed.epoch
 
-        await publish(feed)
-        assert sequences(restarted) == [3]
+        stale = restarted.subscribe(rendered, feed.epoch)
+        assert stale.backlog == [{"type": "reset", "sequence": 3, "epoch": restarted.epoch}]
+
+        await publish(restarted)
+        assert sequences(stale) == [4]
 
     async def test_slow_subscriber_drops_oldest_pending_log_instead_of_growing(self, feed):
         feed = LiveLogFeed(queue_size=2)
@@ -176,6 +193,10 @@ class FakeWebSocket:
     async def send_json(self, event):
         self.sent.append(event)
 
+    async def receive(self):
+        """A connected client that sends nothing; a subclass ends this on disconnect."""
+        await asyncio.Event().wait()
+
 
 class TestLiveLogsEndpoint:
     async def test_accepts_then_streams_new_logs(self):
@@ -184,7 +205,9 @@ class TestLiveLogsEndpoint:
 
         await asyncio.sleep(0)
         assert websocket.accepted is True
-        assert websocket.sent == [{"type": "reset", "sequence": live_log_feed.last_sequence}]
+        assert websocket.sent == [
+            {"type": "reset", "sequence": live_log_feed.last_sequence, "epoch": live_log_feed.epoch}
+        ]
         baseline = live_log_feed.last_sequence
 
         live_log_feed.publish(uuid4(), make_log())
@@ -205,7 +228,9 @@ class TestLiveLogsEndpoint:
         missed = sequences(subscription)[-1]
         live_log_feed.unsubscribe(subscription)
 
-        task = asyncio.create_task(live_logs(websocket, last_sequence=missed - 1))
+        task = asyncio.create_task(
+            live_logs(websocket, last_sequence=missed - 1, last_epoch=live_log_feed.epoch)
+        )
 
         await asyncio.sleep(0)
         assert [event["sequence"] for event in websocket.sent] == [missed]
@@ -213,6 +238,37 @@ class TestLiveLogsEndpoint:
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
+
+    async def test_disconnect_releases_the_subscription_without_another_log(self):
+        class DepartedWebSocket(FakeWebSocket):
+            async def receive(self):
+                # What the ASGI server delivers when the client closes the socket.
+                return {"type": "websocket.disconnect"}
+
+        websocket = DepartedWebSocket()
+        # No log is published: the subscription must not linger until one is.
+        await asyncio.wait_for(asyncio.create_task(live_logs(websocket)), timeout=1)
+
+        assert websocket.sent == [
+            {"type": "reset", "sequence": live_log_feed.last_sequence, "epoch": live_log_feed.epoch}
+        ]
+        assert live_log_feed.subscriber_count() == 0
+
+    async def test_failed_send_of_a_live_log_releases_the_subscription(self):
+        class DroppingWebSocket(FakeWebSocket):
+            async def send_json(self, event):
+                if event["type"] == "log":
+                    raise RuntimeError("client went away")
+                await super().send_json(event)
+
+        task = asyncio.create_task(live_logs(DroppingWebSocket()))
+        await asyncio.sleep(0)
+
+        await publish(live_log_feed)
+
+        with pytest.raises(RuntimeError, match="client went away"):
+            await task
+        assert live_log_feed.subscriber_count() == 0
 
     async def test_failed_send_releases_the_subscription(self):
         class ClosedWebSocket(FakeWebSocket):

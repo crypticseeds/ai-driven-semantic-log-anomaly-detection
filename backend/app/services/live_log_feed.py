@@ -13,7 +13,7 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from app.models.log import ProcessedLogEntry
 
@@ -45,8 +45,10 @@ class LiveLogFeed:
     """Publishes newly ingested logs to WebSocket subscribers.
 
     A bounded history of published events lets a reconnecting client resume from
-    the last sequence it rendered without receiving anything twice. When the
-    client is too far behind, it is told to reload through REST instead.
+    the last sequence it rendered without receiving anything twice. Sequences
+    restart at 1 with each process, so the ``epoch`` of this feed travels with
+    every reset and is what makes a client's sequence comparable: a client from
+    another process, or one too far behind, is told to reload through REST.
     """
 
     def __init__(self, history_size: int = HISTORY_SIZE, queue_size: int = QUEUE_SIZE):
@@ -55,6 +57,8 @@ class LiveLogFeed:
         self._history: deque[dict] = deque(maxlen=history_size)
         self._queue_size = queue_size
         self._sequence = 0
+        # Random per instance, so a restart can never continue an old sequence.
+        self.epoch = uuid4().hex
 
     @property
     def last_sequence(self) -> int:
@@ -84,29 +88,33 @@ class LiveLogFeed:
         except Exception:
             logger.warning("Could not publish log %s to the live feed", log_id, exc_info=True)
 
-    def subscribe(self, last_sequence: int | None) -> LiveLogSubscription:
+    def subscribe(
+        self, last_sequence: int | None = None, last_epoch: str | None = None
+    ) -> LiveLogSubscription:
         """Register the calling event loop's client and build what it missed.
 
         Args:
             last_sequence: Last sequence the client rendered, or None when it has
                 no snapshot yet.
+            last_epoch: Epoch the client's sequences were numbered under. Only
+                its own events are replayed; anything else is a reload.
 
         Returns:
             The backlog to send before anything live and the bounded queue that
-            receives subsequent events. The backlog is a single ``reset`` event
-            when the client must reload through REST instead.
+            receives subsequent events. The backlog is a single ``reset`` event,
+            carrying the epoch to resume from, when the client must reload
+            through REST instead.
         """
         loop = asyncio.get_running_loop()
         subscriber = _Subscriber(loop, asyncio.Queue(maxsize=self._queue_size))
         with self._lock:
             if (
                 last_sequence is None
+                or last_epoch != self.epoch
                 or not self._history
-                # A client ahead of the feed holds a sequence from before a restart.
-                or last_sequence > self._sequence
                 or last_sequence < self._history[0]["sequence"] - 1
             ):
-                backlog = [{"type": "reset", "sequence": self._sequence}]
+                backlog = [{"type": "reset", "sequence": self._sequence, "epoch": self.epoch}]
             else:
                 backlog = [event for event in self._history if event["sequence"] > last_sequence]
             self._subscribers.add(subscriber)
