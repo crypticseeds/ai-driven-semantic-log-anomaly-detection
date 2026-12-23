@@ -114,6 +114,40 @@ describe("LogsPage filter persistence", () => {
         expect(window.sessionStorage.getItem("logs.filters")).toBe("");
     }, 15000);
 
+    it("ignores confidence bounds outside the valid range without falling back to saved filters", async () => {
+        window.sessionStorage.setItem("logs.filters", "level=ERROR");
+        window.history.replaceState(
+            null,
+            "",
+            "/logs?min_confidence=1.5&max_confidence=abc&max_confidence=0.9",
+        );
+
+        render(<LogsPage />);
+
+        await expectLogFetch({});
+        expect(window.sessionStorage.getItem("logs.filters")).toBe("");
+    }, 15000);
+
+    it("ignores an inverted confidence range in the URL", async () => {
+        window.history.replaceState(null, "", "/logs?min_confidence=0.8&max_confidence=0.2");
+
+        render(<LogsPage />);
+
+        await expectLogFetch({});
+    }, 15000);
+
+    it("restores a confidence range from the URL and keeps it in the shareable URL", async () => {
+        window.history.replaceState(null, "", "/logs?min_confidence=0.5&max_confidence=0.8");
+
+        render(<LogsPage />);
+
+        await expectLogFetch({ min_confidence: 0.5, max_confidence: 0.8 });
+        const shared = new URLSearchParams(window.location.search);
+        expect(shared.get("min_confidence")).toBe("0.5");
+        expect(shared.get("max_confidence")).toBe("0.8");
+        expect(window.sessionStorage.getItem("logs.filters")).toBe("min_confidence=0.5&max_confidence=0.8");
+    }, 15000);
+
     it("renders logs streamed over the live feed in the log view", async () => {
         const streamedLog: LogEntry = {
             id: "0d4c3b2a-1234-5678-9abc-def012345678",

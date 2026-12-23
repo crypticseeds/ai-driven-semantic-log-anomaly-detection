@@ -5,6 +5,7 @@ import { LogFeed } from "@/components/log-explorer/log-feed";
 import { VolumeChart } from "@/components/log-explorer/volume-chart";
 import { ConnectionStatus } from "@/components/ui/connection-status";
 import { ErrorBoundary } from "@/components/ui/error-boundary";
+import { FilterBuilder } from "@/components/log-explorer/filter-builder";
 import { useLogFilters } from "./use-log-filters";
 
 export default function LogsPage() {
@@ -22,6 +23,7 @@ export default function LogsPage() {
                         </div>
                         <ConnectionStatus showText />
                     </div>
+                    <FilterBuilder filters={filters} onFilterChange={updateFilters} />
                     <VolumeChart />
                     {initialized ? <LogFeed filters={filters} /> : <div className="flex-1 bg-background" />}
                 </div>

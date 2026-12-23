@@ -20,15 +20,25 @@ interface LogFeedProps {
         service?: string;
         cluster_id?: number;
         is_anomaly?: boolean;
+        min_confidence?: number;
+        max_confidence?: number;
         query?: string;
     };
 }
 
 // A live entry can only be matched against what is known at ingestion time;
-// cluster and anomaly filters need the detection results and wait for the REST snapshot.
+// cluster, anomaly and confidence filters need the detection results and wait
+// for the REST snapshot.
 function matchesFilters(log: LogEntry, filters: LogFeedProps["filters"]): boolean {
     if (!filters) return true;
-    if (filters.cluster_id !== undefined || filters.is_anomaly !== undefined) return false;
+    if (
+        filters.cluster_id !== undefined ||
+        filters.is_anomaly !== undefined ||
+        filters.min_confidence !== undefined ||
+        filters.max_confidence !== undefined
+    ) {
+        return false;
+    }
     if (filters.level && log.level.toUpperCase() !== filters.level.toUpperCase()) return false;
     if (filters.service && !log.service.toLowerCase().includes(filters.service.toLowerCase())) {
         return false;

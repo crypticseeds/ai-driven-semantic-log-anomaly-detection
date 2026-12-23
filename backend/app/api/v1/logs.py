@@ -7,7 +7,7 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import JSONResponse
 from qdrant_client.http.models import FieldCondition, Filter, MatchValue
-from sqlalchemy import and_, func
+from sqlalchemy import and_, case, func
 from sqlalchemy.orm import Session
 
 from app.db.postgres import AnomalyResult, ClusteringMetadata, LogEntry
@@ -19,6 +19,14 @@ from app.services.embedding_service import BudgetExceededError, embedding_servic
 from app.services.qdrant_service import qdrant_service
 
 router = APIRouter(prefix="/api/v1/logs", tags=["logs"])
+
+# Anomaly confidence is the detector's raw anomaly score held to the 0-1 range, the
+# same value the inference endpoint reports as confidence.
+CONFIDENCE = case(
+    (AnomalyResult.anomaly_score < 0.0, 0.0),
+    (AnomalyResult.anomaly_score > 1.0, 1.0),
+    else_=AnomalyResult.anomaly_score,
+)
 
 
 @router.get("/search")
@@ -40,6 +48,14 @@ async def search_logs(
     is_anomaly: Annotated[
         bool | None, Query(description="Filter by anomaly status (true/false)")
     ] = None,
+    min_confidence: Annotated[
+        float | None,
+        Query(ge=0.0, le=1.0, description="Minimum anomaly confidence (0.0-1.0)"),
+    ] = None,
+    max_confidence: Annotated[
+        float | None,
+        Query(ge=0.0, le=1.0, description="Maximum anomaly confidence (0.0-1.0)"),
+    ] = None,
     db: Session = Depends(get_db),
 ) -> JSONResponse:
     """Search logs with optional filters and semantic search support.
@@ -58,6 +74,8 @@ async def search_logs(
         use_semantic_search: Use semantic search with vector embeddings
         similarity_threshold: Minimum similarity score (0.0-1.0) for semantic search
         is_anomaly: Filter by anomaly status (true for anomalies only, false for normal only)
+        min_confidence: Only logs whose anomaly confidence is at least this value
+        max_confidence: Only logs whose anomaly confidence is at most this value
         db: Database session
 
     Returns:
@@ -76,6 +94,8 @@ async def search_logs(
                 offset=offset,
                 similarity_threshold=similarity_threshold,
                 is_anomaly=is_anomaly,
+                min_confidence=min_confidence,
+                max_confidence=max_confidence,
                 db=db,
             )
 
@@ -83,13 +103,19 @@ async def search_logs(
         # Build query filters
         filters = []
 
-        # If filtering by anomaly status, we need to join with AnomalyResult
+        # Anomaly status and confidence need the AnomalyResult row, so a log
+        # without a detection result never matches either filter.
+        anomaly_conditions = []
         if is_anomaly is not None:
+            anomaly_conditions.append(AnomalyResult.is_anomaly == is_anomaly)
+        if min_confidence is not None:
+            anomaly_conditions.append(min_confidence <= CONFIDENCE)
+        if max_confidence is not None:
+            anomaly_conditions.append(max_confidence >= CONFIDENCE)
+        if anomaly_conditions:
             # Create a subquery for anomaly filtering to avoid loading IDs into memory
             anomaly_subquery = (
-                db.query(AnomalyResult.log_entry_id)
-                .filter(AnomalyResult.is_anomaly == is_anomaly)
-                .subquery()
+                db.query(AnomalyResult.log_entry_id).filter(and_(*anomaly_conditions)).subquery()
             )
             # Apply the subquery filter to the main query
             filters.append(LogEntry.id.in_(db.query(anomaly_subquery.c.log_entry_id)))
@@ -190,6 +216,11 @@ async def search_logs(
         raise HTTPException(status_code=500, detail=f"Error searching logs: {str(e)}") from e
 
 
+def _confidence_of(anomaly_score: float) -> float:
+    """Hold a raw anomaly score to the 0-1 confidence range."""
+    return min(1.0, max(0.0, anomaly_score))
+
+
 async def _semantic_search(
     query: str,
     level: str | None,
@@ -200,6 +231,8 @@ async def _semantic_search(
     offset: int,
     similarity_threshold: float | None,
     is_anomaly: bool | None,
+    min_confidence: float | None,
+    max_confidence: float | None,
     db: Session,
 ) -> JSONResponse:
     """Perform semantic search using Qdrant vector search with hybrid filtering.
@@ -214,6 +247,8 @@ async def _semantic_search(
         offset: Pagination offset
         similarity_threshold: Minimum similarity score
         is_anomaly: Filter by anomaly status
+        min_confidence: Minimum anomaly confidence (0.0-1.0)
+        max_confidence: Maximum anomaly confidence (0.0-1.0)
         db: Database session
 
     Returns:
@@ -298,6 +333,16 @@ async def _semantic_search(
 
         # Apply anomaly filter if specified
         if is_anomaly is not None and entry_is_anomaly != is_anomaly:
+            continue
+
+        # A confidence range needs a detection result, as in the text search
+        entry_score = anomaly_info.get("anomaly_score")
+        confidence = None if entry_score is None else _confidence_of(entry_score)
+        if confidence is None and (min_confidence is not None or max_confidence is not None):
+            continue
+        if min_confidence is not None and confidence < min_confidence:
+            continue
+        if max_confidence is not None and confidence > max_confidence:
             continue
 
         # Apply time filters if specified
