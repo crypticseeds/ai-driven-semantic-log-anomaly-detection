@@ -160,6 +160,16 @@ describe("LogFeed live updates", () => {
         expect(screen.queryByText("streamed")).toBeNull();
     });
 
+    it("leaves confidence filtered views to the REST snapshot", async () => {
+        const socket = await renderFeed({ min_confidence: 0.5 });
+        act(() => socket.receive({ type: "reset", sequence: 1 }));
+
+        act(() => socket.receive(liveEvent(2, "live-1", "streamed")));
+        await act(async () => {});
+
+        expect(screen.queryByText("streamed")).toBeNull();
+    });
+
     it("fills an empty view as soon as the first log is ingested", async () => {
         snapshotIncludes([], liveLog("live-1", "first ever"));
         const socket = await renderFeed();

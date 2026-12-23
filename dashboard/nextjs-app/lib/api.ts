@@ -483,6 +483,8 @@ export interface LogSearchParams {
     service?: string;
     cluster_id?: number;
     is_anomaly?: boolean;
+    min_confidence?: number;
+    max_confidence?: number;
     limit?: number;
     offset?: number;
     start_time?: string;
