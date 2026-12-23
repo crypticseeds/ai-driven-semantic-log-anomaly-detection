@@ -1,10 +1,8 @@
 name: Snyk Security Scan
 
+# Optional scheduled cross-check. Trivy is the blocking PR/main scanner;
+# removing push/pull_request here avoids duplicate gates and duplicate findings.
 on:
-  push:
-    branches: [main, develop]
-  pull_request:
-    branches: [main, develop]
   schedule:
     # Run daily at 00:00 UTC
     - cron: "0 0 * * *"
@@ -38,7 +36,7 @@ jobs:
           uv sync --dev
 
       - name: Run Snyk to check for vulnerabilities
-        uses: snyk/actions/python@master
+        uses: snyk/actions/python@11b673cfb4b0dc0d860a1323caa199d54950dcce
         continue-on-error: true
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
@@ -82,7 +80,7 @@ jobs:
           cache-to: type=gha,mode=max
 
       - name: Run Snyk to check container for vulnerabilities
-        uses: snyk/actions/docker@master
+        uses: snyk/actions/docker@11b673cfb4b0dc0d860a1323caa199d54950dcce
         continue-on-error: true
         env:
           SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}

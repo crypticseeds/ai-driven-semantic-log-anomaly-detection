@@ -1,4 +1,4 @@
-FROM python:3.15.3-slim
+FROM python:3.13-slim
 
 WORKDIR /app
 
@@ -10,9 +10,8 @@ COPY pyproject.toml ./
 COPY uv.lock* ./
 COPY backend/pyproject.toml ./backend/
 
-# Install dependencies (include pip for packages that need it)
-RUN uv sync --frozen || uv sync && \
-    uv pip install pip
+# Install exactly the locked dependency set.
+RUN uv sync --frozen
 
 # Copy application code (maintain backend/ structure for workspace)
 COPY backend/ ./backend/
