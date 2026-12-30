@@ -5,11 +5,19 @@ on:
     branches: [main, develop]
     paths:
       - "infra/docker/**"
+      - "backend/app/**"
+      - "dashboard/nextjs-app/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/container-scan.yml"
   pull_request:
     branches: [main, develop]
     paths:
       - "infra/docker/**"
+      - "backend/app/**"
+      - "dashboard/nextjs-app/**"
+      - "pyproject.toml"
+      - "uv.lock"
       - ".github/workflows/container-scan.yml"
   schedule:
     # Run weekly on Monday at 00:00 UTC
@@ -60,25 +68,46 @@ jobs:
           context: ${{ matrix.dockerfile.context }}
           file: ${{ matrix.dockerfile.path }}
           push: false
+          load: true
           tags: ${{ matrix.dockerfile.name }}:local
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
       - name: Run Trivy vulnerability scanner
         if: steps.check_dockerfile.outputs.exists == 'true'
-        uses: aquasecurity/trivy-action@master
-        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ matrix.dockerfile.name }}:local
           format: "sarif"
           output: "trivy-results-${{ matrix.dockerfile.name }}.sarif"
           severity: "CRITICAL,HIGH"
+          limit-severities-for-sarif: true
           exit-code: "1"
-          scanners: "vuln,config,secret"
+          scanners: "vuln,misconfig,secret"
+
+      - name: Summarize findings without matched content
+        if: always() && hashFiles(format('trivy-results-{0}.sarif', matrix.dockerfile.name)) != ''
+        env:
+          SARIF_FILE: trivy-results-${{ matrix.dockerfile.name }}.sarif
+        run: |
+          python - <<'PY'
+          import json
+          import os
+
+          with open(os.environ["SARIF_FILE"]) as sarif_file:
+              report = json.load(sarif_file)
+          for run in report.get("runs", []):
+              for result in run.get("results", []):
+                  locations = [
+                      f"{location['physicalLocation']['artifactLocation']['uri']}:{location['physicalLocation'].get('region', {}).get('startLine', '')}"
+                      for location in result.get("locations", [])
+                  ]
+                  print(f"{result.get('ruleId', 'unknown')}: {', '.join(locations)}")
+          PY
 
       - name: Upload Trivy results to GitHub Security
         uses: github/codeql-action/upload-sarif@v4
-        if: steps.check_dockerfile.outputs.exists == 'true' && hashFiles(format('trivy-results-{0}.sarif', matrix.dockerfile.name)) != ''
+        if: always() && steps.check_dockerfile.outputs.exists == 'true' && hashFiles(format('trivy-results-{0}.sarif', matrix.dockerfile.name)) != ''
         with:
           sarif_file: "trivy-results-${{ matrix.dockerfile.name }}.sarif"
           category: "trivy-${{ matrix.dockerfile.name }}"
@@ -95,20 +124,37 @@ jobs:
         uses: actions/checkout@v7.0.1
 
       - name: Run Trivy filesystem scan
-        uses: aquasecurity/trivy-action@master
-        continue-on-error: true
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: "fs"
           scan-ref: "."
           format: "sarif"
           output: "trivy-fs-results.sarif"
           severity: "CRITICAL,HIGH"
+          limit-severities-for-sarif: true
           exit-code: "1"
-          scanners: "vuln,config,secret"
+          scanners: "vuln,misconfig,secret"
+
+      - name: Summarize filesystem findings without matched content
+        if: always() && hashFiles('trivy-fs-results.sarif') != ''
+        run: |
+          python - <<'PY'
+          import json
+
+          with open("trivy-fs-results.sarif") as sarif_file:
+              report = json.load(sarif_file)
+          for run in report.get("runs", []):
+              for result in run.get("results", []):
+                  locations = [
+                      f"{location['physicalLocation']['artifactLocation']['uri']}:{location['physicalLocation'].get('region', {}).get('startLine', '')}"
+                      for location in result.get("locations", [])
+                  ]
+                  print(f"{result.get('ruleId', 'unknown')}: {', '.join(locations)}")
+          PY
 
       - name: Upload Trivy filesystem results to GitHub Security
         uses: github/codeql-action/upload-sarif@v4
-        if: hashFiles('trivy-fs-results.sarif') != ''
+        if: always() && hashFiles('trivy-fs-results.sarif') != ''
         with:
           sarif_file: "trivy-fs-results.sarif"
           category: "trivy-filesystem"

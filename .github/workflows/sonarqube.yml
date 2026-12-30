@@ -37,10 +37,9 @@ jobs:
         run: |
           uv sync --dev
 
-      - name: Run tests with coverage
+      - name: Run complete test suite with coverage
         run: |
-          # Exclude Kafka tests until they are fixed - see Linear issue DEV-41
-          uv run python -m pytest backend/tests --ignore=backend/tests/unit/test_kafka_service.py -v --cov=backend/app --cov-report=xml --cov-report=term
+          uv run python -m pytest backend/tests -v --cov=backend/app --cov-report=xml --cov-report=term
 
       - name: SonarQube Scan
         uses: sonarsource/sonarqube-scan-action@v8.5.1
